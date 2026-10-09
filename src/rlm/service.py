@@ -152,10 +152,12 @@ class MeterBook:
                 time.sleep(0.01)
 
     def rows(self) -> list[dict]:
-        """Every row of the meter, in file order."""
-        if not self.path.exists():
-            return []
-        return [jsonlib.loads(line) for line in self.path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        """Every row of the meter, in file order, read under the lock so no row is half written."""
+        with self.locked():
+            if not self.path.exists():
+                return []
+            text = self.path.read_text(encoding="utf-8")
+        return [jsonlib.loads(line) for line in text.splitlines() if line.strip()]
 
     def _append(self, row: dict) -> dict:
         row = {"time": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"), **row}
@@ -249,9 +251,12 @@ class ReplyStore:
         self._lock = threading.Lock()
 
     def get(self, call: str) -> str | None:
-        if not self.path.exists():
-            return None
-        for line in self.path.read_text(encoding="utf-8").splitlines():
+        """The reply of a call, or None where the store has none."""
+        with self._lock:
+            if not self.path.exists():
+                return None
+            text = self.path.read_text(encoding="utf-8")
+        for line in text.splitlines():
             if line.strip():
                 row = jsonlib.loads(line)
                 if row["call"] == call:
@@ -259,6 +264,7 @@ class ReplyStore:
         return None
 
     def put(self, call: str, text: str) -> None:
+        """Keeps the reply of a call."""
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self.path.open("a", encoding="utf-8") as handle:
