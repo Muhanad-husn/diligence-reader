@@ -17,6 +17,9 @@ def isolated_settings(tmp_path_factory, monkeypatch):
     the settings file is a fresh one and the claude command is reported absent, so the defaults
     every test meets are the open models of today."""
     monkeypatch.setenv("RLM_CLAUDE_CODE", "off")
+    # The private service's switch and configuration are set by the tests that run as the service.
+    monkeypatch.delenv("RLM_SERVICE", raising=False)
+    monkeypatch.delenv("RLM_SERVICE_CONFIG", raising=False)
     monkeypatch.setenv("RLM_SETTINGS", str(tmp_path_factory.mktemp("settings") / "settings.json"))
     from rlm import gateway
 
