@@ -112,7 +112,7 @@ def test_a_put_may_name_some_fields_and_keeps_the_rest(api):
 
 
 @pytest.mark.parametrize("body, named", [
-    ({"writer": "bedrock/claude-sonnet-5-5"}, "bedrock/claude-sonnet-5-5"),
+    ({"writer": "bedrock/claude-opus-9"}, "bedrock/claude-opus-9"),
     ({"notes": "acme/not-a-model"}, "acme/not-a-model"),
     ({"write": "tree", "group": "anthropic/claude-haiku-9"}, "anthropic/claude-haiku-9"),
 ])

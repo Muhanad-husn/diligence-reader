@@ -37,8 +37,8 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Str
 from fastapi.staticfiles import StaticFiles
 
 from app import events
-from app.runner import DEAL_FILE, MODELS_FILE, Runner, runner_from_env
-from rlm import __version__, cli, settings
+from app.runner import CLIENT_FILE, DEAL_FILE, MODELS_FILE, Runner, runner_from_env
+from rlm import __version__, cli, models, settings
 from rlm import ingest as ingest_stage
 from rlm.gateway import CLAUDE_CODE_MODELS, Gateway, Meter, register_listing
 
@@ -176,7 +176,10 @@ def create_app(
     def settings_payload(chosen: settings.Settings) -> dict:
         """The settings, the defaults and the choices the page draws its form from."""
         found = settings.claude_code_found()
-        choices = list(settings.OPEN_CHOICES)
+        if settings.service_mode():
+            choices = list(models.DIRECT_CHOICES)
+        else:
+            choices = list(settings.OPEN_CHOICES)
         if found:
             choices += sorted(CLAUDE_CODE_MODELS)
         return {
@@ -231,9 +234,15 @@ def create_app(
         name: str | None = Form(None),
         deal: str = Form("share"),
         models_field: str | None = Form(None, alias="models"),
+        client: str | None = Form(None),
         x_openrouter_key: str | None = Header(None),
     ):
         key = given(x_openrouter_key)
+        client = (client or "").strip() or None
+        if settings.service_mode() and client is None:
+            raise Refused(422, "bad-settings", "a run of the service names its client")
+        if client is not None and not NAME.match(client):
+            raise Refused(422, "bad-settings", "a client is lower case letters, digits and dashes")
         chosen = settings.current()
         if models_field:
             try:
@@ -263,6 +272,8 @@ def create_app(
             shutil.rmtree(runs_root / run_id, ignore_errors=True)
             raise
         (runs_root / run_id / DEAL_FILE).write_text(deal + "\n", encoding="utf-8")
+        if client is not None:
+            (runs_root / run_id / CLIENT_FILE).write_text(client + "\n", encoding="utf-8")
         write_models(runs_root / run_id, chosen)
         if key:
             keys[run_id] = key

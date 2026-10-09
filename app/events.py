@@ -40,6 +40,9 @@ FIXES = {
     "unknown-model": "A model id is not one this tool can run. Pick the models again and retry.",
     "bad-settings": "The model settings cannot be run. Change them and retry.",
     "declined": "The estimate was not accepted, so nothing was sent.",
+    "no-route": "No route to Claude is funded for this run. The founder sets the funding in the service configuration.",
+    "cap-reached": "A call would pass the client's cap or the service's cap, so it was not sent. Raise the cap, then retry.",
+    "input-too-large": "A call would carry more than 100,000 input tokens, so it was not sent. Report a problem.",
     "stopped": "You stopped the run. Retry resumes from the stage that stopped.",
     "unexpected": "The run stopped for an unexpected reason. Read run.log in the run folder, then retry.",
 }

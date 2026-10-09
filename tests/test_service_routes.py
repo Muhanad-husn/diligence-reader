@@ -16,7 +16,6 @@ import json
 import threading
 from pathlib import Path
 
-import httpx
 import pytest
 
 from rlm import cli, models, notes, routes, service, settings
@@ -374,7 +373,7 @@ def test_a_note_piece_too_large_for_one_call_is_split_in_two_not_dropped(tmp_pat
     gateway = service_gateway(tmp_path, bedrock=bedrock)
     piece = [
         {"doc": "big.md", "anchor": f"big.md#l{index}", "heading": "", "kind": "paragraph", "ordinal": index,
-         "text": "word " * 40_000}
+         "text": f"word{index} " * 33_000}
         for index in (1, 2)
     ]
 

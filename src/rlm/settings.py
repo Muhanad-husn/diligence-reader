@@ -10,10 +10,17 @@ file, the file saved on this machine, the defaults. The defaults are the open mo
 or Claude through Claude Code for every task when Claude Code is on the machine: Haiku 5.5 for
 the notes, Sonnet 5.5 for the group step and the writer, with the tree.
 
-A claude-code/ id runs on headless Claude Code and every other id is an OpenRouter id. validate
-refuses an id before any call is made: a claude-code id Claude Code does not serve here, an
-OpenRouter id that the model list does not carry. The list is read by the caller, since reading
-it is a request and a refusal must cost none.
+A claude-code/ id runs on headless Claude Code, an anthropic/ or bedrock/ id of rlm.models on
+the Anthropic API or Bedrock, and every other id is an OpenRouter id. validate refuses an id
+before any call is made: a claude-code id Claude Code does not serve here, a direct id its
+table does not hold, an OpenRouter id that the model list does not carry. The list is read by
+the caller, since reading it is a request and a refusal must cost none.
+
+The private service runs where RLM_SERVICE is 1, which the image sets. There, Claude Code is
+never a choice, whether or not the claude command is on the machine: it runs on the founder's
+subscription and is for building and testing only. Every task runs on Claude through a route,
+and the defaults are SERVICE_DEFAULTS, the client preset; the route a run takes is rlm.routes'
+choice, and on_route puts each task on it.
 """
 
 from __future__ import annotations
@@ -25,6 +32,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Callable
 
+from rlm import models
 from rlm.gateway import CLAUDE_CODE_MODELS, CLAUDE_CODE_PREFIX, OFF_GATEWAY, PRICES
 
 TASKS = ("notes", "group", "writer")
@@ -85,19 +93,50 @@ CLAUDE_CODE_DEFAULTS = Settings(
 )
 
 
+# The client preset of the private service: Haiku 5.5 for the notes and Sonnet 5.5 for the group
+# step and the writer, with the tree, on Bedrock until rlm.routes puts the run on its route.
+SERVICE_DEFAULTS = Settings(
+    notes="bedrock/claude-haiku-5-5",
+    group="bedrock/claude-sonnet-5-5",
+    writer="bedrock/claude-sonnet-5-5",
+    write="both-tree-first",
+)
+
+
+def service_mode(env: dict | None = None) -> bool:
+    """Says whether this process is the private service: RLM_SERVICE is 1, true or on."""
+    env = os.environ if env is None else env
+    return env.get("RLM_SERVICE", "").strip().lower() in ("1", "true", "on")
+
+
+def on_route(settings: "Settings", route: str) -> "Settings":
+    """The settings with every direct model on route. Raises KeyError for a task that is not a
+    direct model."""
+    return replace(
+        settings,
+        notes=models.route_model(settings.notes, route),
+        group=models.route_model(settings.group, route),
+        writer=models.route_model(settings.writer, route),
+    )
+
+
 def claude_code_found(
     which: Callable[[str], str | None] | None = None, env: dict | None = None
 ) -> bool:
-    """Says whether the claude command is on this machine. RLM_CLAUDE_CODE=off says it is not."""
+    """Says whether the claude command is on this machine and may be used. RLM_CLAUDE_CODE=off
+    says it is not, and the service never uses it."""
     env = os.environ if env is None else env
-    if env.get("RLM_CLAUDE_CODE", "").strip().lower() == "off":
+    if service_mode(env) or env.get("RLM_CLAUDE_CODE", "").strip().lower() == "off":
         return False
     return (which or shutil.which)("claude") is not None
 
 
 def default_settings(claude_code: bool | None = None) -> Settings:
-    """The defaults: Claude Code's Haiku for the notes and its Sonnet for the group step and the
-    writer when Claude Code is found, the open models of today when it is not."""
+    """The defaults: the client preset in the service; else Claude Code's Haiku for the notes
+    and its Sonnet for the group step and the writer when Claude Code is found, the open models
+    of today when it is not."""
+    if service_mode():
+        return SERVICE_DEFAULTS
     found = claude_code_found() if claude_code is None else claude_code
     return CLAUDE_CODE_DEFAULTS if found else OPEN_DEFAULTS
 
@@ -160,16 +199,21 @@ def on_claude_code(model: str) -> bool:
     return model.startswith(CLAUDE_CODE_PREFIX)
 
 
+def on_open_router(model: str) -> bool:
+    """Says whether an id is an OpenRouter id: neither Claude Code's nor a direct one."""
+    return not on_claude_code(model) and not models.is_direct(model)
+
+
 def needs_key(settings: Settings) -> bool:
     """Says whether a used task runs on OpenRouter, and so the run needs an OpenRouter key."""
-    return any(not on_claude_code(settings.task(task)) for task in used_tasks(settings))
+    return any(on_open_router(settings.task(task)) for task in used_tasks(settings))
 
 
 def needs_listing(settings: Settings) -> bool:
     """Says whether checking the settings needs OpenRouter's model list: an OpenRouter id the
     five models of PRICES do not already vouch for."""
     return any(
-        not on_claude_code(settings.task(task)) and settings.task(task) not in PRICES
+        on_open_router(settings.task(task)) and settings.task(task) not in PRICES
         for task in used_tasks(settings)
     )
 
@@ -179,6 +223,10 @@ def refusal(model: str, task: str) -> str:
     name = TASK_NAMES[task]
     if on_claude_code(model):
         return f"{model} (the {name}) is not a Claude Code model here; the choices are {', '.join(sorted(CLAUDE_CODE_MODELS))}"
+    if models.is_direct(model):
+        return f"{model} (the {name}) is not a model of its route here; the choices are {', '.join(models.DIRECT_CHOICES)}"
+    if service_mode():
+        return f"{model} (the {name}) is not served by the service, which runs Claude on the Anthropic API or Bedrock only"
     return f"{model} (the {name}) is not a model OpenRouter lists"
 
 
@@ -191,13 +239,24 @@ def validate(
 
     listing is OpenRouter's model list as ids to rates, read by the caller; without it an
     OpenRouter id is known only if PRICES holds it. require_claude_code refuses a claude-code
-    id when the claude command is not on this machine.
+    id when the claude command is not on this machine. In the service a claude-code id is
+    refused whatever the machine holds, and so is an OpenRouter id.
     """
     if settings.write is not None and settings.write not in TREE_MODES:
         raise SettingsError(f"write is one of {', '.join(TREE_MODES)} or empty, not {settings.write}")
+    service = service_mode()
     for task in used_tasks(settings):
         model = settings.task(task)
-        if on_claude_code(model):
+        if service and on_claude_code(model):
+            raise SettingsError(
+                f"{model} (the {TASK_NAMES[task]}) runs on Claude Code, which the service never runs; "
+                f"the choices are {', '.join(models.DIRECT_CHOICES)}"
+            )
+        if models.is_direct(model):
+            known = models.known_direct(model)
+        elif service:
+            known = False
+        elif on_claude_code(model):
             known = model in CLAUDE_CODE_MODELS
             if known and require_claude_code and not claude_code_found():
                 raise SettingsError(f"{model} (the {TASK_NAMES[task]}) needs Claude Code, which is not on this machine")

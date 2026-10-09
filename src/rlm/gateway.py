@@ -226,7 +226,11 @@ _LEDGER_ROW = re.compile(
 
 
 class CapExceeded(Exception):
-    """Raised before a request when its estimate would pass a phase cap or the total ceiling."""
+    """Raised before a request when its estimate would pass a phase cap or the total ceiling,
+    or, in the service, a client's cap or the global cap. Every later call would be refused the
+    same way, so it stops the pass."""
+
+    stops_every_call = True
 
 
 class NoReply(Exception):
@@ -279,7 +283,10 @@ class ProviderError(Exception):
 
 
 def stops_every_call(exc: BaseException) -> bool:
-    """Says whether an exception is a gateway status that refuses every call, not one request."""
+    """Says whether an exception refuses every call, not one request: a gateway status that
+    does, or an exception that says so of itself, as a cap reached or no route does."""
+    if getattr(exc, "stops_every_call", False) is True:
+        return True
     if isinstance(exc, ProviderError):
         return exc.status in STOPPING_STATUSES
     return (

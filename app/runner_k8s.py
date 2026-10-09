@@ -33,7 +33,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from app.runner import deal_args, models_args
+from app.runner import client_args, deal_args, models_args
 
 # Where Kubernetes mounts a pod's service account: its token, its namespace and the cluster CA.
 ACCOUNT_DIR = Path("/var/run/secrets/kubernetes.io/serviceaccount")
@@ -149,7 +149,11 @@ class KubernetesRunner:
                                 "imagePullPolicy": self.pull_policy,
                                 "command": ["python", "-m", "app.runner_k8s"],
                                 "args": self.args(room, run_dir),
-                                "env": [{"name": "RLM_RUN_TOKEN", "value": token}],
+                                # Every Job is a run of the private service, which never runs Claude Code.
+                                "env": [
+                                    {"name": "RLM_RUN_TOKEN", "value": token},
+                                    {"name": "RLM_SERVICE", "value": "1"},
+                                ],
                                 "volumeMounts": self.volume_mounts,
                             }
                         ],
@@ -308,6 +312,7 @@ def main(
             command += ["--phase", args.phase]
         command += models_args(run_dir)
         command += deal_args(run_dir)
+        command += client_args(run_dir)
         return cli.main(command, gateway=Gateway(api_key=key, transport=transport))
 
 

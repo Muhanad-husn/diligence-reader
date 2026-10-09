@@ -250,18 +250,32 @@ rewritten here the day a bake-off runs, and the day the weekly model check finds
 price moved, since the estimate a user confirms is built from this table. A bake-off's winner
 stands at the prices of its day.
 
-**Client rooms, founder's decision of 2026-10-06.** A room that must not leave Anthropic's
-terms runs all on Claude: Claude Haiku 4.5 for the notes and Claude Sonnet 5.5 for the group step
-and the writer, through the Anthropic API directly (Claude for Startups credits), with AWS
-Bedrock as the second route (Activate credits). The ids are `anthropic/<model>` and
-`bedrock/<model>`, kept in `src/rlm/models.py`, which refuses any other. Per million tokens,
-Anthropic's pricing page of 2026-10-06: Haiku 4.5 is $1 in and $5 out, a cache read $0.10 and a
-five minute cache write $1.25; Sonnet 5.5 is $2 in and $10 out, $0.20 and $2.50. The Message
-Batches API takes half off every rate, for the notes only, and stacks with caching. Bedrock's
-global profile is priced as Anthropic's; a geographic profile (the default region is
-eu-central-1, so `eu.`) carries a ten percent premium, which the estimate and the books apply to
-both models. These two models are the client preset; the defaults above are unchanged, and the
-bake-off tables above were not rerun for them.
+**Client rooms, the private service (founder's decisions of 2026-10-06, 2026-10-09 and
+2026-10-10).** A client room runs all on Claude: Haiku 5.5 for the notes and Sonnet 5.5 for the
+group step and the writer, the client preset, on one of two routes: the Anthropic API or Claude
+in Amazon Bedrock (the Messages API at Bedrock's bedrock-mantle endpoint). The ids are
+`anthropic/<model>` and `bedrock/<model>`, kept in `src/rlm/models.py`, which refuses any other.
+Bedrock ids, from Anthropic's Bedrock page of 2026-10-10: `anthropic.claude-haiku-5-5`,
+`anthropic.claude-sonnet-5-5`, `anthropic.claude-haiku-4-5`. Per million tokens, Anthropic's
+pricing page of 2026-10-10: Haiku 5.5 is $0.10 in and $0.50 out, a cache read $0.01 and a five
+minute cache write $0.125, for a prompt of up to 100,000 tokens, and five times each above it;
+Sonnet 5.5 is $2 in and $10 out, $0.10 and $2.50; Haiku 4.5 is $1 and $5, $0.10 and $1.25. The
+Message Batches API takes half off every rate, on the Anthropic API only, and stacks with caching.
+A Bedrock call is booked with the ten percent premium of a regional endpoint until the AWS bill
+says otherwise.
+
+Each run takes the route funded that day: a credit-funded route first, the cheaper of two for
+that run, and a self-paid route only with the founder's yes (`allow_self_paid`, off by default).
+Funding, caps and the meter file are configuration (`deploy/service.json`, named by
+`RLM_SERVICE_CONFIG`); today Bedrock is on AWS Activate credits and the Anthropic API is
+self-paid, so every run goes to Bedrock. Every call is booked to the meter with its client,
+route, tokens and price; a call that could pass its client's cap or the global cap is refused
+before it is sent; a call is never sent or booked twice across a retry, a rerun or a fallback;
+no call carries more than 100,000 input tokens. Claude Code is never served by the service image.
+
+The one real Bedrock check, once the key is set: `python -m rlm.bedrock_check`, one small call
+per Bedrock id, each printed with its input tokens and worst case before it is sent, under a
+hard $1 total on its own meter.
 
 What one full note pass on sample 1 cost at the prices of 2026-09-06 (about 90k tokens in, about
 60k out

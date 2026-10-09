@@ -1,35 +1,41 @@
-"""The two direct providers behind the gateway: the Anthropic API and AWS Bedrock.
+"""The two direct providers behind the gateway: the Anthropic API and Claude in Amazon Bedrock.
 
 Gateway.complete sends an `anthropic/` id to AnthropicProvider and a `bedrock/` id to
-BedrockProvider; nothing else calls them. Each draw is one request. It comes back as a Draw: the
+BedrockProvider; nothing else calls them. Both speak the Messages API: Bedrock serves it at its
+bedrock-mantle endpoint through the SDK's AnthropicBedrockMantle client, so the two send the
+same request under their own model id. Each draw is one request. It comes back as a Draw: the
 reply text, the tokens its usage reports split as the provider splits them, why it stopped and
 the dollars it cost at the rates of rlm.models, cache reads and writes and the batch discount
 included. The gateway asks again once where a draw has no reply, as it does for OpenRouter.
 
 The system message is the one fixed block of a request: the instructions that every call of a
-stage repeats. It is sent as a cached block (cache_control on the Anthropic API, a cachePoint on
-Bedrock), so a call after the first reads it at a tenth of the input rate. A provider caches a
-prefix only once it holds the model's minimum, 4096 tokens on Haiku 4.5 and 512 on Sonnet 5.5;
-a shorter block is sent the same and is not cached, and costs nothing extra.
+stage repeats. It is sent as a cached block (cache_control), so a call after the first reads it
+at the cache read rate. A provider caches a prefix only once it holds the model's minimum, 4096
+tokens on Haiku 4.5 and 512 on the 5.5 models; a shorter block is sent the same and is not
+cached, and costs nothing extra.
 
 A reply is the text blocks of the answer. Thinking blocks are not the reply, though their tokens
-are billed as output and counted so. Sonnet 5.5 refuses a temperature, so it is sent none; Haiku
-4.5 is asked at zero. Neither is asked for JSON by a parameter, since the prompts ask for it.
+are billed as output and counted so. A 5.5 model refuses a temperature, so it is sent none, and
+is asked for the effort its Claude Code twin runs at: Sonnet 5.5 medium, Haiku 5.5 low. Haiku
+4.5 is asked at temperature zero. None is asked for JSON by a parameter, since the prompts ask
+for it.
 
-The Message Batches API serves notes on an anthropic/ id when the user ticks batch. A call sent
-as a batch waits in BatchQueue until no call has joined it for `window` seconds, is then sent in
-one batch with every call that waited with it, and returns when the batch has ended. The first
-asks of a whole pass of notes therefore go as one batch and the re-asks as a second. A request
-the batch did not answer, errored, expired or canceled, is not billed and is a draw with no
-reply.
+The Message Batches API serves notes on an anthropic/ id when the run asks for a batch; Bedrock
+has no batches. A call sent as a batch waits in BatchQueue until no call has joined it for
+`window` seconds, is then sent in one batch with every call that waited with it, and returns
+when the batch has ended. The first asks of a whole pass of notes therefore go as one batch and
+the re-asks as a second. A request the batch did not answer, errored, expired or canceled, is
+not billed and is a draw with no reply.
 
 A failure of either provider that carries an HTTP status is raised as ProviderError with the
-status, which is what lets a refused key or an empty account stop the run on its code.
+status, which is what lets a refused key or an empty account stop the run on its code. Bedrock
+with no AWS credentials found is a refused key.
 """
 
 from __future__ import annotations
 
 import itertools
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -186,82 +192,80 @@ class BatchQueue:
                     held.event.set()
 
 
-class AnthropicProvider:
-    """Draws from the Anthropic API. The client is injectable so a test can fake it; without
-    one the SDK's client is built on first use, with the key given or ANTHROPIC_API_KEY."""
 
-    name = "anthropic"
 
-    def __init__(
-        self,
-        client=None,
-        api_key: str | None = None,
-        window: float = BATCH_WINDOW_SECONDS,
-        poll: float = BATCH_POLL_SECONDS,
-        max_requests: int = MAX_BATCH_REQUESTS,
-        max_bytes: int = MAX_BATCH_BYTES,
-        sleep=time.sleep,
-    ):
+def request(model: str, model_id: str, messages: list[dict], max_tokens: int) -> dict:
+    """The Messages API body of one request: the model id, the cap, the cached system block,
+    the other messages, and the temperature or the effort its family takes."""
+    system, turns = split_messages(messages)
+    params = {
+        "model": model_id,
+        "max_tokens": max_tokens,
+        "messages": [{"role": turn["role"], "content": turn["content"]} for turn in turns],
+    }
+    if system:
+        params["system"] = [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
+    family = models.family_of(model)
+    if family.sampling:
+        params["temperature"] = 0
+    if family.effort is not None:
+        params["output_config"] = {"effort": family.effort}
+    return params
+
+
+def no_credentials(exc: Exception) -> bool:
+    """Says whether a failure is the AWS credential chain finding no credentials."""
+    return "NoCredentials" in type(exc).__name__
+
+
+class MessagesProvider:
+    """Draws from a Messages API client. A subclass says how its client is built and which id
+    its requests carry. The client is injectable so a test can fake it."""
+
+    name = ""
+
+    def __init__(self, client=None):
         self._client = client
-        self._api_key = api_key
         self._built = threading.Lock()
-        self._queue: BatchQueue | None = None
-        self._queue_settings = (window, poll, max_requests, max_bytes, sleep)
+
+    def build(self):
+        """The real client, built on first use."""
+        raise NotImplementedError
+
+    def model_id(self, model: str) -> str:
+        """The id the provider takes for a model."""
+        raise NotImplementedError
 
     def client(self):
-        """The Anthropic client, built on first use. Raises ProviderError 401 with no key."""
+        """The client, built on first use."""
         with self._built:
             if self._client is None:
-                import os
-
-                key = self._api_key or os.environ.get("ANTHROPIC_API_KEY", "")
-                if not key:
-                    raise ProviderError(401, "ANTHROPIC_API_KEY is not set")
-                import anthropic
-
-                self._client = anthropic.Anthropic(api_key=key, timeout=TIMEOUT_SECONDS, max_retries=3)
+                self._client = self.build()
             return self._client
 
-    def queue(self) -> BatchQueue:
-        client = self.client()
-        with self._built:
-            if self._queue is None:
-                window, poll, max_requests, max_bytes, sleep = self._queue_settings
-                self._queue = BatchQueue(client, window, poll, max_requests, max_bytes, sleep)
-            return self._queue
+    def request(self, model: str, messages: list[dict], max_tokens: int) -> dict:
+        """The body of one request under this provider's model id."""
+        return request(model, self.model_id(model), messages, max_tokens)
 
-    @staticmethod
-    def request(model: str, messages: list[dict], max_tokens: int) -> dict:
-        """The body of one request: the cached system block, the other messages and the cap."""
-        system, turns = split_messages(messages)
-        params = {
-            "model": models.anthropic_model_id(model),
-            "max_tokens": max_tokens,
-            "messages": [{"role": turn["role"], "content": turn["content"]} for turn in turns],
-        }
-        if system:
-            params["system"] = [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
-        if models.family_of(model).sampling:
-            params["temperature"] = 0
-        return params
+    def submit(self, params: dict, batch: bool):
+        """The reply message of one live request."""
+        with self.client().messages.stream(**params) as stream:
+            return stream.get_final_message()
 
     def draw(self, model: str, messages: list[dict], max_tokens: int, batch: bool = False) -> Draw:
         """One request, live or in a batch, and its answer."""
         params = self.request(model, messages, max_tokens)
         started = time.monotonic()
         try:
-            if batch:
-                outcome = self.queue().submit(params)
-                if outcome.type != "succeeded":
-                    return Draw("", 0, 0, 0, 0, outcome.type, 0.0, time.monotonic() - started)
-                reply = outcome.message
-            else:
-                with self.client().messages.stream(**params) as stream:
-                    reply = stream.get_final_message()
+            reply = self.submit(params, batch)
         except ProviderError:
             raise
         except Exception as exc:
+            if no_credentials(exc):
+                raise ProviderError(401, f"{self.name}: no AWS credentials were found: {exc}") from exc
             raise provider_error(self.name, exc) from exc
+        if isinstance(reply, Draw):
+            return Draw(reply.text, 0, 0, 0, 0, reply.stop, 0.0, time.monotonic() - started)
         usage = reply.usage
         fresh = int(getattr(usage, "input_tokens", 0) or 0)
         read = int(getattr(usage, "cache_read_input_tokens", 0) or 0)
@@ -281,78 +285,82 @@ class AnthropicProvider:
         )
 
 
-class BedrockProvider:
-    """Draws from AWS Bedrock through boto3's Converse call, on the standard AWS credential
-    chain. The client is injectable so a test can fake it."""
+class AnthropicProvider(MessagesProvider):
+    """Draws from the Anthropic API, live or through the Message Batches API. Without a client
+    the SDK's client is built on first use, with the key given or ANTHROPIC_API_KEY."""
+
+    name = "anthropic"
+
+    def __init__(
+        self,
+        client=None,
+        api_key: str | None = None,
+        window: float = BATCH_WINDOW_SECONDS,
+        poll: float = BATCH_POLL_SECONDS,
+        max_requests: int = MAX_BATCH_REQUESTS,
+        max_bytes: int = MAX_BATCH_BYTES,
+        sleep=time.sleep,
+    ):
+        super().__init__(client)
+        self._api_key = api_key
+        self._queue: BatchQueue | None = None
+        self._queue_settings = (window, poll, max_requests, max_bytes, sleep)
+
+    def build(self):
+        """The Anthropic client. Raises ProviderError 401 with no key."""
+        key = self._api_key or os.environ.get("ANTHROPIC_API_KEY", "")
+        if not key:
+            raise ProviderError(401, "ANTHROPIC_API_KEY is not set")
+        import anthropic
+
+        return anthropic.Anthropic(api_key=key, timeout=TIMEOUT_SECONDS, max_retries=3)
+
+    def model_id(self, model: str) -> str:
+        return models.anthropic_model_id(model)
+
+    def queue(self) -> BatchQueue:
+        """The batch queue of this provider's client, made on first use."""
+        client = self.client()
+        with self._built:
+            if self._queue is None:
+                window, poll, max_requests, max_bytes, sleep = self._queue_settings
+                self._queue = BatchQueue(client, window, poll, max_requests, max_bytes, sleep)
+            return self._queue
+
+    def submit(self, params: dict, batch: bool):
+        """The reply of one request, live or in a batch; a request the batch did not answer is
+        a Draw with no reply and its outcome as its stop."""
+        if not batch:
+            return super().submit(params, batch)
+        outcome = self.queue().submit(params)
+        if outcome.type != "succeeded":
+            return Draw("", 0, 0, 0, 0, outcome.type, 0.0, 0.0)
+        return outcome.message
+
+
+class BedrockProvider(MessagesProvider):
+    """Draws from Claude in Amazon Bedrock through the SDK's AnthropicBedrockMantle client, in
+    region, on the standard AWS credential chain or AWS_BEARER_TOKEN_BEDROCK."""
 
     name = "bedrock"
 
     def __init__(self, client=None, region: str = models.DEFAULT_REGION):
-        self._client = client
+        super().__init__(client)
         self.region = region
-        self._built = threading.Lock()
 
-    def client(self):
-        """The bedrock-runtime client of the region, built on first use."""
-        with self._built:
-            if self._client is None:
-                import boto3
-                from botocore.config import Config
+    def client_kwargs(self) -> dict:
+        """What the Mantle client is built with."""
+        return {"aws_region": self.region, "timeout": TIMEOUT_SECONDS, "max_retries": 3}
 
-                self._client = boto3.client(
-                    "bedrock-runtime",
-                    region_name=self.region,
-                    config=Config(
-                        read_timeout=TIMEOUT_SECONDS,
-                        connect_timeout=30,
-                        retries={"max_attempts": 4, "mode": "standard"},
-                    ),
-                )
-            return self._client
+    def build(self):
+        """The Mantle client of the region. Raises ProviderError 401 where it cannot be built,
+        which is no credentials or no region."""
+        from anthropic import AnthropicBedrockMantle
 
-    def request(self, model: str, messages: list[dict], max_tokens: int) -> dict:
-        """The arguments of one Converse call: the region's profile, the cached system block,
-        the other messages and the cap."""
-        system, turns = split_messages(messages)
-        config = {"maxTokens": max_tokens}
-        if models.family_of(model).sampling:
-            config["temperature"] = 0
-        kwargs = {
-            "modelId": models.bedrock_model_id(model, self.region),
-            "messages": [{"role": turn["role"], "content": [{"text": turn["content"]}]} for turn in turns],
-            "inferenceConfig": config,
-        }
-        if system:
-            kwargs["system"] = [{"text": system}, {"cachePoint": {"type": "default"}}]
-        return kwargs
-
-    def draw(self, model: str, messages: list[dict], max_tokens: int, batch: bool = False) -> Draw:
-        """One Converse call and its answer."""
-        kwargs = self.request(model, messages, max_tokens)
-        started = time.monotonic()
         try:
-            response = self.client().converse(**kwargs)
-        except ProviderError:
-            raise
+            return AnthropicBedrockMantle(**self.client_kwargs())
         except Exception as exc:
-            if type(exc).__name__ == "NoCredentialsError":
-                raise ProviderError(401, "no AWS credentials were found in the standard credential chain") from exc
-            raise provider_error(self.name, exc) from exc
-        usage = response.get("usage") or {}
-        fresh = int(usage.get("inputTokens") or 0)
-        read = int(usage.get("cacheReadInputTokens") or 0)
-        written = int(usage.get("cacheWriteInputTokens") or 0)
-        out = int(usage.get("outputTokens") or 0)
-        blocks = ((response.get("output") or {}).get("message") or {}).get("content") or []
-        text = "".join(block.get("text") or "" for block in blocks if "text" in block)
-        stop = response.get("stopReason")
-        return Draw(
-            text=text,
-            fresh=fresh,
-            cache_read=read,
-            cache_write=written,
-            tokens_out=out,
-            stop=CUT_OFF if stop == "max_tokens" else stop,
-            cost=models.cost(model, fresh, out, read, written, region=self.region),
-            seconds=time.monotonic() - started,
-        )
+            raise ProviderError(401, f"bedrock: the client could not be built: {exc}") from exc
+
+    def model_id(self, model: str) -> str:
+        return models.bedrock_model_id(model)

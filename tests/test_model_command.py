@@ -121,7 +121,6 @@ class ListingTransport(httpx.MockTransport):
         (["--notes-model", "acme/not-a-model"], "acme/not-a-model"),
         (["--write", "tree", "--middle-model", "acme/not-a-model"], "acme/not-a-model"),
         (["--notes-model", "anthropic/claude-haiku-9"], "anthropic/claude-haiku-9"),
-        (["--writer-model", "bedrock/claude-sonnet-5-5"], "bedrock/claude-sonnet-5-5"),
     ],
 )
 def test_an_id_open_router_does_not_list_is_refused_with_its_name_before_any_call(tmp_path, capsys, flags, named):
@@ -143,16 +142,17 @@ def test_an_id_open_router_does_not_list_is_refused_with_its_name_before_any_cal
     assert len(ledger.rows()) == 1
 
 
-def test_an_unknown_claude_code_id_is_refused_without_asking_open_router_anything(tmp_path, capsys):
+@pytest.mark.parametrize("unknown", ["claude-code/claude-opus-9", "bedrock/claude-opus-9"])
+def test_an_unknown_claude_code_id_is_refused_without_asking_open_router_anything(tmp_path, capsys, unknown):
     room = copy_room(tmp_path)
     network = NoNetwork()
     code = cli.main(
         ["run", str(room), "--out", str(tmp_path / "run"), "--yes", "--write", "tree",
-         "--middle-model", "claude-code/claude-opus-9"],
+         "--middle-model", unknown],
         gateway=Gateway(api_key="k", transport=network, rate_limit_waits=()),
     )
     assert code == 1
-    assert "claude-code/claude-opus-9" in capsys.readouterr().out
+    assert unknown in capsys.readouterr().out
     assert not network.requests
     assert run_json(tmp_path / "run")["code"] == "unknown-model"
 

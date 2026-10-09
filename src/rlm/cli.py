@@ -49,6 +49,15 @@ Money: a user's run spends the user's credits and books nothing. Without `--phas
 reads or writes LEDGER.md and no cap applies; the dollars are counted by a Meter for run.json
 alone. `--phase N` is for this build's own gate runs: the calls are booked to LEDGER.md under
 phase N and refused past its cap, as every other phase's are.
+
+The private service (RLM_SERVICE=1, rlm.settings.service_mode) runs a client's room: `--client`
+names the client and is required. After ingest the run is priced on each route the service
+configuration funds (rlm.routes), the route is chosen by its rule, every task is put on it, and
+the stages call through rlm.service.ServiceGateway, which counts, caps and meters each call to
+the client and never pays for one twice. The notes go through the Message Batches API where the
+run is on the Anthropic API and the configuration says batch_notes. run.json names the client
+and the route. A run with no funded route stops on no-route, a call past a cap on cap-reached,
+and a call too large for the service on input-too-large, each before that call is sent.
 """
 
 from __future__ import annotations
@@ -68,13 +77,14 @@ from rlm import dossier as dossier_stage
 from rlm import export as export_stage
 from rlm import ingest as ingest_stage
 from rlm import map as map_stage
-from rlm import settings
+from rlm import models, routes, service, settings
 from rlm import notes as notes_stage
 from rlm import pick as pick_stage
 from rlm import tree as tree_stage
 from rlm import write as write_stage
 from rlm.gateway import (
     PHASE_CAPS,
+    CapExceeded,
     Gateway,
     Ledger,
     Meter,
@@ -110,6 +120,9 @@ ERROR_CODES = (
     "declined",
     "unknown-model",
     "bad-settings",
+    "no-route",
+    "cap-reached",
+    "input-too-large",
     "unexpected",
 )
 
@@ -175,6 +188,12 @@ def code_of(exc: BaseException) -> str:
     """The error code an exception stops a run on."""
     if isinstance(exc, Stopped):
         return exc.code
+    if isinstance(exc, routes.RouteRefused):
+        return "no-route"
+    if isinstance(exc, CapExceeded):
+        return "cap-reached"
+    if isinstance(exc, service.InputTooLarge):
+        return "input-too-large"
     if isinstance(exc, httpx.HTTPStatusError):
         return STATUS_CODES.get(exc.response.status_code, "unexpected")
     if isinstance(exc, ProviderError):
@@ -356,6 +375,8 @@ class RunState:
         self.carried = float(before.get("dollars", 0.0))
         self.estimate = before.get("estimate")
         self.models = before.get("models")
+        self.client = before.get("client")
+        self.route = before.get("route")
         self.stage = "ingest"
 
     def write(self, status: str, code: str | None = None) -> None:
@@ -373,6 +394,9 @@ class RunState:
             "models": self.models,
             "version": __version__,
         }
+        if self.client is not None:
+            state["client"] = self.client
+            state["route"] = self.route
         self.run_dir.mkdir(parents=True, exist_ok=True)
         (self.run_dir / RUN_FILE).write_text(
             json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -438,6 +462,44 @@ def gateway_for(found: settings.Settings, gateway: Gateway | None, ranked: bool 
     return gateway
 
 
+def route_estimates(
+    room: Path, run_dir: Path, notes_left: bool, write_left: bool, chosen: settings.Settings, config: routes.RouteConfig
+) -> dict[str, float]:
+    """What the model calls ahead would cost on each route the configuration does not have off,
+    the notes at the batch price where the run would send them as a batch."""
+    found = {}
+    for route, status in config.funding.items():
+        if status == routes.OFF:
+            continue
+        priced = estimate(room, run_dir, notes_left, write_left, settings.on_route(chosen, route))
+        found[route] = (batch_priced(priced) if batch_notes(config, route) else priced).dollars
+    return found
+
+
+def batch_notes(config: routes.RouteConfig, route: str) -> bool:
+    """Says whether a run on a route sends its notes as a batch."""
+    return config.batch_notes and route == models.ANTHROPIC
+
+
+def batch_priced(found: Estimate) -> Estimate:
+    """An estimate with its notes at the Message Batches price."""
+    if "notes" not in found.tasks:
+        return found
+    tasks = {name: dict(task) for name, task in found.tasks.items()}
+    tasks["notes"]["dollars"] *= 1 - models.BATCH_DISCOUNT
+    return Estimate(
+        found.notes_tokens, found.write_tokens, sum(task["dollars"] for task in tasks.values()), found.group_tokens, tasks
+    )
+
+
+def service_settings(chosen: settings.Settings) -> None:
+    """Refuses, in the service, settings whose tasks are not all Claude on a route."""
+    for task in settings.used_tasks(chosen):
+        model = chosen.task(task)
+        if not models.known_direct(model):
+            raise Stopped("bad-settings", settings.refusal(model, task))
+
+
 def run(args: argparse.Namespace, gateway: Gateway | None, ledger: Ledger | None) -> int:
     """Runs every stage not yet done on one room into one run folder; 0 when the run is done."""
     room = Path(args.room)
@@ -460,6 +522,8 @@ def run(args: argparse.Namespace, gateway: Gateway | None, ledger: Ledger | None
     stage_argv = [str(room), str(run_dir), "--phase", phase]
 
     state = RunState(run_dir, meter)
+    in_service = settings.service_mode()
+    config = None
     try:
         try:
             chosen = resolve_settings(args)
@@ -467,7 +531,14 @@ def run(args: argparse.Namespace, gateway: Gateway | None, ledger: Ledger | None
             raise Stopped("bad-settings", str(exc)) from exc
         state.models = chosen.to_dict()
         state.stage = "ingest"
+        if in_service:
+            if not (args.client or "").strip():
+                raise Stopped("bad-settings", "a run of the service names its client with --client")
+            state.client = args.client.strip()
+            config = routes.load_config()
         check_settings(chosen, gateway)
+        if in_service:
+            service_settings(chosen)
 
         if not done("ingest", run_dir):
             state.write("running")
@@ -475,19 +546,44 @@ def run(args: argparse.Namespace, gateway: Gateway | None, ledger: Ledger | None
 
         notes_left = not done("notes", run_dir)
         write_left = not done("write", run_dir)
+        if in_service:
+            estimates = route_estimates(room, run_dir, notes_left, write_left, chosen, config)
+            allowed = routes.allowed(config, estimates)
+            state.route = allowed[0]
+            chosen = settings.on_route(chosen, state.route)
+            state.models = chosen.to_dict()
+            print(
+                f"route: {state.route} for client {state.client}, of "
+                + ", ".join(f"{route} ${dollars:.2f}" for route, dollars in estimates.items())
+            )
         if notes_left or write_left:
             state.stage = "notes" if notes_left else "write"
             found = estimate(room, run_dir, notes_left, write_left, chosen)
+            if in_service and batch_notes(config, state.route):
+                found = batch_priced(found)
             state.estimate = round(found.dollars, 6)
             state.write("running")
             confirm(found, args.yes)
             gateway = gateway_for(chosen, gateway, args.rank is not None)
+        if in_service:
+            inner = gateway if gateway is not None else Gateway()
+            inner.region = config.region
+            gateway = service.ServiceGateway(
+                inner,
+                client=state.client,
+                run=run_dir.resolve().name,
+                config=config,
+                routes=allowed,
+                replies=run_dir / "calls.jsonl",
+            )
 
         mode = chosen.write
         state.stage = "notes"
         if notes_left:
             state.write("running")
             notes_argv = [*stage_argv, "--model", chosen.notes]
+            if in_service and batch_notes(config, state.route):
+                notes_argv.append("--batch")
             if notes_stage.main(notes_argv, gateway=gateway, ledger=meter) != 0:
                 raise Stopped("unexpected", "the notes pass did not start")
             if not done("notes", run_dir):
@@ -633,6 +729,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--settings",
         default=None,
         help="a JSON file of model settings for this run, laid over the saved settings",
+    )
+    runner.add_argument(
+        "--client",
+        default=None,
+        help="the client a run of the private service is metered and capped to; required there",
     )
     args = parser.parse_args(argv)
     if args.command is None:

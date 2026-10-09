@@ -11,6 +11,11 @@
 # library: pandoc ships inside pypandoc-binary and Typst inside the typst wheel. Claude Code is
 # not in the image, so claude-code/ models are for a local install. The saved model settings
 # live in the runs volume so that they outlive the container.
+#
+# The runtime image is the private MergeSeat service: RLM_SERVICE=1 refuses Claude Code and
+# every model that is not Claude on the Anthropic API or Bedrock, and RLM_SERVICE_CONFIG names
+# the funding of each route, the caps and the meter file. Mount a configuration of your own
+# over /app/deploy/service.json to change them; the funding is configuration, not code.
 
 FROM python:3.13-slim@sha256:3dd7cc108ec1493442514f5c2a871af6af0ec31d768ff6e378a93340c3b3db5f AS deps
 
@@ -52,7 +57,9 @@ USER app
 FROM deps AS runtime
 ENV PYTHONPATH=/app/src:/app \
     RLM_RUNS=/app/runs \
-    RLM_SETTINGS=/app/runs/settings.json
+    RLM_SETTINGS=/app/runs/settings.json \
+    RLM_SERVICE=1 \
+    RLM_SERVICE_CONFIG=/app/deploy/service.json
 COPY . /app/
 USER app
 EXPOSE 8000
