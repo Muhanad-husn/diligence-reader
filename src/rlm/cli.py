@@ -79,6 +79,7 @@ from rlm.gateway import (
     Ledger,
     Meter,
     NoReply,
+    ProviderError,
     estimate_tokens,
     price,
     register_listing,
@@ -176,6 +177,8 @@ def code_of(exc: BaseException) -> str:
         return exc.code
     if isinstance(exc, httpx.HTTPStatusError):
         return STATUS_CODES.get(exc.response.status_code, "unexpected")
+    if isinstance(exc, ProviderError):
+        return STATUS_CODES.get(exc.status, "unexpected")
     if isinstance(exc, NoReply):
         return "empty-reply"
     if isinstance(exc, ingest_stage.UnreadableFile):

@@ -325,5 +325,5 @@ def test_the_stage_commands_default_to_the_same_models_as_the_settings():
     assert notes.parse_args(["room", "run"]).model == settings.OPEN_DEFAULTS.notes
     assert tree.parse_args(["room", "run"]).model == settings.OPEN_DEFAULTS.group
     assert write.parse_args(["room", "run"]).model == settings.OPEN_DEFAULTS.writer
-    with pytest.raises(SystemExit):
-        notes.parse_args(["room", "run", "--batch"])
+    # The private service keeps the Message Batches flag on the notes stage.
+    assert notes.parse_args(["room", "run", "--batch"]).batch is True
