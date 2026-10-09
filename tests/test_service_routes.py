@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from rlm import cli, models, notes, routes, service, settings
+from rlm import cli, models, notes, quotas, routes, service, settings
 from rlm.gateway import CapExceeded, ClaudeCode, Gateway, NoReply, ProviderError
 from rlm.providers import AnthropicProvider, BedrockProvider
 from test_phase8_command import FAKE_REPORT, copy_room, run_json
@@ -35,17 +35,24 @@ TODAY = {"bedrock": "credits", "anthropic": "self"}
 ROOMY = {"global": 100.0, "default_client": 50.0, "clients": {}}
 
 
-def config_file(tmp_path, funding=None, allow_self_paid=None, caps=None, batch_notes=False) -> Path:
-    """A service configuration in tmp_path; allow_self_paid is left out of the file when None."""
+def config_file(
+    tmp_path, funding=None, allow_self_paid=None, caps=None, batch_notes=False, profile=None, quotas_confirmed=None
+) -> Path:
+    """A service configuration in tmp_path; allow_self_paid, the Bedrock profile and the quota
+    confirmation are left out of the file when None."""
     data = {
         "funding": funding or TODAY,
-        "region": "eu-central-1",
+        "region": "us-east-1",
         "batch_notes": batch_notes,
         "caps": caps or ROOMY,
         "meter": str(tmp_path / "meter.jsonl"),
     }
     if allow_self_paid is not None:
         data["allow_self_paid"] = allow_self_paid
+    if profile is not None:
+        data["bedrock_profile"] = profile
+    if quotas_confirmed is not None:
+        data["bedrock_quotas_confirmed"] = quotas_confirmed
     path = tmp_path / "service.json"
     path.write_text(json.dumps(data), encoding="utf-8")
     return path
@@ -58,8 +65,24 @@ def inner_gateway(anthropic=None, bedrock=None, claude_code=None) -> Gateway:
         rate_limit_waits=(),
         claude_code=claude_code,
         anthropic=AnthropicProvider(client=anthropic or FakeAnthropic(), window=0.05, poll=0.0),
-        bedrock=BedrockProvider(client=bedrock or FakeBedrock(), region="eu-central-1"),
+        bedrock=BedrockProvider(client=bedrock or FakeBedrock(), region="us-east-1"),
     )
+
+
+def quota_rows(haiku=1_000_000.0, sonnet=1_000_000.0, prefix="Cross-region model inference") -> list[dict]:
+    """Service Quotas rows of the kind AWS names for Claude cross-region inference."""
+    rows = []
+    for name, value in (("Claude Haiku 5.5", haiku), ("Claude Sonnet 5.5", sonnet)):
+        for kind in ("tokens per minute", "requests per minute"):
+            rows.append({"QuotaName": f"{prefix} {kind} for Anthropic {name}", "Value": value})
+    rows.append({"QuotaName": "Cross-region model inference tokens per minute for Anthropic Claude Opus 5.5", "Value": 0.0})
+    return rows
+
+
+@pytest.fixture
+def quotas_up(monkeypatch):
+    """Service Quotas read through IAM and every 5.5 quota above zero."""
+    monkeypatch.setattr(quotas, "default_reader", lambda region: quota_rows())
 
 
 def service_gateway(
@@ -133,7 +156,9 @@ def test_funding_is_read_from_the_file_the_environment_names_and_the_founders_ye
     assert config.funding == {"bedrock": "credits", "anthropic": "self"}
     assert config.allow_self_paid is False
     assert config.meter == tmp_path / "meter.jsonl"
-    assert config.region == "eu-central-1"
+    assert config.region == "us-east-1"
+    assert config.bedrock_profile == "us"
+    assert config.bedrock_quotas_confirmed is False
 
 
 @pytest.mark.parametrize(
@@ -143,6 +168,8 @@ def test_funding_is_read_from_the_file_the_environment_names_and_the_founders_ye
         {"funding": {"azure": "credits"}},
         {"funding": {"bedrock": "credits"}, "allow_self_paid": "yes"},
         {"funding": {"bedrock": "credits"}, "caps": {"global": -1}},
+        {"funding": {"bedrock": "credits"}, "bedrock_profile": "eu"},
+        {"funding": {"bedrock": "credits"}, "bedrock_quotas_confirmed": "yes"},
     ],
 )
 def test_a_configuration_that_cannot_be_read_refuses_the_run(tmp_path, data):
@@ -158,6 +185,7 @@ def test_the_shipped_configuration_is_today_bedrock_on_credits_and_no_self_paid_
     config = routes.load_config(ROOT / "deploy" / "service.json")
     assert config.funding == {"bedrock": "credits", "anthropic": "self"}
     assert config.allow_self_paid is False
+    assert (config.region, config.bedrock_profile, config.bedrock_quotas_confirmed) == ("us-east-1", "us", False)
 
 
 def test_a_route_model_is_the_same_claude_on_the_other_provider():
@@ -229,8 +257,9 @@ def test_the_global_cap_counts_every_clients_spend(tmp_path):
 
 def test_the_worst_case_of_a_call_is_two_draws_of_its_input_at_the_cache_write_rate_and_its_whole_reply_cap():
     rates = models.family_of(B_SONNET).rates
-    expected = 2 * (1000 * rates.cache_write + 500 * rates.output) / 1e6 * models.BEDROCK_PREMIUM
-    assert service.worst_case(B_SONNET, 1000, 500) == pytest.approx(expected)
+    expected = 2 * (1000 * rates.cache_write + 500 * rates.output) / 1e6
+    assert service.worst_case(B_SONNET, 1000, 500) == pytest.approx(expected * 1.10)
+    assert service.worst_case(B_SONNET, 1000, 500, profile="global") == pytest.approx(expected)
 
 
 def test_calls_in_flight_count_against_the_cap(tmp_path):
@@ -486,9 +515,15 @@ def room_answer(params, index):
     return message(FAKE_REPORT, fresh=20000, out=5000)
 
 
-def service_run(tmp_path, monkeypatch, funding, client="acme", batch_notes=False, extra=()):
+def service_run(tmp_path, monkeypatch, funding, client="acme", batch_notes=False, extra=(), rows=None, confirmed=None):
     monkeypatch.setenv("RLM_SERVICE", "1")
-    monkeypatch.setenv("RLM_SERVICE_CONFIG", str(config_file(tmp_path, funding, batch_notes=batch_notes)))
+    monkeypatch.setenv(
+        "RLM_SERVICE_CONFIG", str(config_file(tmp_path, funding, batch_notes=batch_notes, quotas_confirmed=confirmed))
+    )
+    # rows: the quotas Service Quotas lists, the five above zero when None, and none readable when "unread".
+    monkeypatch.setattr(
+        quotas, "default_reader", lambda region: None if rows == "unread" else (quota_rows() if rows is None else rows)
+    )
     room = copy_room(tmp_path)
     run_dir = tmp_path / "run"
     plain = tmp_path / "plain.json"
@@ -509,7 +544,7 @@ def test_a_service_run_on_todays_funding_runs_all_on_bedrock_and_meters_every_ca
     assert state["route"] == "bedrock" and state["client"] == "acme"
     assert state["models"]["notes"] == B_HAIKU and state["models"]["writer"] == B_SONNET
     assert bedrock.calls and not anthropic.calls
-    assert {params["model"] for params in bedrock.calls} == {"anthropic.claude-haiku-5-5", "anthropic.claude-sonnet-5-5"}
+    assert {params["modelId"] for params in bedrock.calls} == {"us.anthropic.claude-haiku-5-5", "us.anthropic.claude-sonnet-5-5"}
     rows = [json.loads(line) for line in (tmp_path / "meter.jsonl").read_text(encoding="utf-8").splitlines()]
     books = [row for row in rows if row["kind"] == "book"]
     assert len(books) == len(bedrock.calls)
@@ -549,7 +584,7 @@ def test_a_service_run_needs_a_client(tmp_path, monkeypatch):
     assert not bedrock.calls
 
 
-def test_a_service_run_past_its_clients_cap_stops_on_its_own_code(tmp_path, monkeypatch):
+def test_a_service_run_past_its_clients_cap_stops_on_its_own_code(tmp_path, monkeypatch, quotas_up):
     monkeypatch.setenv("RLM_SERVICE", "1")
     caps = {"global": 100.0, "default_client": 0.0, "clients": {}}
     monkeypatch.setenv("RLM_SERVICE_CONFIG", str(config_file(tmp_path, TODAY, caps=caps)))
@@ -608,13 +643,16 @@ def test_the_bedrock_check_calls_each_bedrock_model_once_prints_before_each_and_
 
     bedrock = FakeBedrock(answer)
     meter = tmp_path / "check.jsonl"
-    code = bedrock_check.main(["--meter", str(meter)], gateway=inner_gateway(bedrock=bedrock))
+    code = bedrock_check.main(
+        ["--meter", str(meter)], gateway=inner_gateway(bedrock=bedrock), reader=lambda region: quota_rows()
+    )
     out = "".join(printed_before) + capsys.readouterr().out
     assert code == 0
-    sent = [params["model"] for params in bedrock.calls]
+    sent = [params["modelId"] for params in bedrock.calls]
     assert sorted(sent) == sorted(models.bedrock_model_id(model) for model in models.BEDROCK_IDS)
+    assert sorted(sent) == ["us.anthropic.claude-haiku-5-5", "us.anthropic.claude-sonnet-5-5"]
     for index, params in enumerate(bedrock.calls):
-        assert params["model"] in printed_before[index] and "input tokens" in printed_before[index]
+        assert params["modelId"] in printed_before[index] and "input tokens" in printed_before[index]
     rows = [json.loads(line) for line in meter.read_text(encoding="utf-8").splitlines()]
     books = [row for row in rows if row["kind"] == "book"]
     assert len(books) == len(models.BEDROCK_IDS)
@@ -628,7 +666,11 @@ def test_the_bedrock_check_stops_at_its_cap_before_a_call(tmp_path, capsys):
     from rlm import bedrock_check
 
     bedrock = FakeBedrock()
-    code = bedrock_check.main(["--meter", str(tmp_path / "m.jsonl"), "--cap", "0.0000001"], gateway=inner_gateway(bedrock=bedrock))
+    code = bedrock_check.main(
+        ["--meter", str(tmp_path / "m.jsonl"), "--cap", "0.0000001"],
+        gateway=inner_gateway(bedrock=bedrock),
+        reader=lambda region: quota_rows(),
+    )
     assert code == 1
     assert not bedrock.calls
     assert "refused" in capsys.readouterr().out
@@ -639,13 +681,259 @@ def test_the_bedrock_check_reports_a_model_that_fails_and_goes_on(tmp_path, caps
     from rlm import bedrock_check
 
     def answer(params, index):
-        if params["model"] == "anthropic.claude-sonnet-5-5":
+        if params["modelId"] == "us.anthropic.claude-sonnet-5-5":
             raise StatusError(404, "no such model")
         return message("ok", fresh=12, out=3)
 
     bedrock = FakeBedrock(answer)
-    code = bedrock_check.main(["--meter", str(tmp_path / "m.jsonl")], gateway=inner_gateway(bedrock=bedrock))
+    code = bedrock_check.main(
+        ["--meter", str(tmp_path / "m.jsonl")], gateway=inner_gateway(bedrock=bedrock), reader=lambda region: quota_rows()
+    )
     out = capsys.readouterr().out
     assert code == 1
     assert f"{B_SONNET} fail" in out and f"{B_HAIKU} ok" in out
     assert len(bedrock.calls) == len(models.BEDROCK_IDS)
+
+
+# ---------------------------------------------------------------- issue #166: the quota gate before any Bedrock call
+
+
+def test_quotas_above_zero_for_every_model_pass_the_gate():
+    gate = quotas.gate([B_HAIKU, B_SONNET], "us", "us-east-1", confirmed=False, reader=lambda region: quota_rows())
+    assert gate.ok
+    assert any("Claude Haiku 5.5" in line for line in gate.lines)
+
+
+@pytest.mark.parametrize("haiku, sonnet", [(0.0, 1000.0), (1000.0, 0.0), (0.0, 0.0)])
+def test_a_quota_of_zero_refuses_whatever_the_founder_confirmed(haiku, sonnet):
+    for confirmed in (False, True):
+        gate = quotas.gate(
+            [B_HAIKU, B_SONNET], "us", "us-east-1", confirmed=confirmed, reader=lambda region: quota_rows(haiku, sonnet)
+        )
+        assert not gate.ok
+        assert any(" 0" in line or "zero" in line for line in gate.lines)
+
+
+def test_a_quota_that_is_not_listed_refuses():
+    rows = [row for row in quota_rows() if "Sonnet" not in row["QuotaName"]]
+    gate = quotas.gate([B_HAIKU, B_SONNET], "us", "us-east-1", confirmed=False, reader=lambda region: rows)
+    assert not gate.ok and any("Claude Sonnet 5.5" in line for line in gate.lines)
+
+
+def test_the_global_profile_reads_the_global_quotas():
+    us_only = quota_rows()
+    gate = quotas.gate([B_HAIKU], "global", "us-east-1", confirmed=False, reader=lambda region: us_only)
+    assert not gate.ok
+    both = us_only + quota_rows(prefix="Global cross-region model inference")
+    assert quotas.gate([B_HAIKU], "global", "us-east-1", confirmed=False, reader=lambda region: both).ok
+
+
+def test_with_only_a_bearer_key_the_quotas_cannot_be_read_and_the_gate_needs_the_founders_confirmation():
+    unread = lambda region: None  # noqa: E731
+    gate = quotas.gate([B_HAIKU, B_SONNET], "us", "us-east-1", confirmed=False, reader=unread)
+    assert not gate.ok
+    assert any("--quotas-confirmed" in line for line in gate.lines)
+    assert quotas.gate([B_HAIKU, B_SONNET], "us", "us-east-1", confirmed=True, reader=unread).ok
+
+
+def test_a_quota_read_that_fails_needs_the_founders_confirmation_too():
+    def denied(region):
+        raise RuntimeError("AccessDenied for servicequotas:ListServiceQuotas")
+
+    assert not quotas.gate([B_HAIKU], "us", "us-east-1", confirmed=False, reader=denied).ok
+    assert quotas.gate([B_HAIKU], "us", "us-east-1", confirmed=True, reader=denied).ok
+
+
+def test_service_quotas_are_read_page_by_page_for_the_bedrock_service_code():
+    class Paginator:
+        def __init__(self):
+            self.asked = []
+
+        def paginate(self, **kwargs):
+            self.asked.append(kwargs)
+            rows = quota_rows()
+            return [{"Quotas": rows[:2]}, {"Quotas": rows[2:]}]
+
+    class Client:
+        def __init__(self):
+            self.paginator = Paginator()
+
+        def get_paginator(self, name):
+            assert name == "list_service_quotas"
+            return self.paginator
+
+    client = Client()
+    assert quotas.read_quotas(client) == quota_rows()
+    assert client.paginator.asked == [{"ServiceCode": "bedrock"}]
+
+
+def test_with_no_iam_credentials_the_default_reader_reads_nothing(monkeypatch):
+    class Session:
+        def get_credentials(self):
+            return None
+
+    monkeypatch.setattr(quotas, "aws_session", lambda: Session())
+    assert quotas.default_reader("us-east-1") is None
+
+
+def test_a_service_run_on_bedrock_with_its_quotas_at_zero_makes_no_call(tmp_path, monkeypatch):
+    code, run_dir, bedrock, anthropic = service_run(tmp_path, monkeypatch, TODAY, rows=quota_rows(0.0, 0.0))
+    assert code == 1
+    assert run_json(run_dir)["code"] == "no-route"
+    assert not bedrock.calls and not anthropic.calls
+
+
+def test_a_service_run_on_bedrock_with_only_a_bearer_key_runs_on_the_founders_confirmation(tmp_path, monkeypatch):
+    code, run_dir, bedrock, anthropic = service_run(tmp_path, monkeypatch, TODAY, rows="unread", confirmed=True)
+    assert code == 0, run_json(run_dir)
+    assert bedrock.calls
+    again = tmp_path / "again"
+    again.mkdir()
+    code, run_dir, bedrock, anthropic = service_run(again, monkeypatch, TODAY, rows="unread", confirmed=False)
+    assert code == 1 and run_json(run_dir)["code"] == "no-route"
+    assert not bedrock.calls
+
+
+def test_when_bedrock_fails_its_quota_gate_the_run_takes_another_funded_route(tmp_path, monkeypatch):
+    code, run_dir, bedrock, anthropic = service_run(
+        tmp_path, monkeypatch, {"bedrock": "credits", "anthropic": "credits"}, rows=quota_rows(0.0, 0.0)
+    )
+    assert code == 0, run_json(run_dir)
+    assert run_json(run_dir)["route"] == "anthropic"
+    assert not bedrock.calls and anthropic.calls
+
+
+def test_the_route_choice_prices_bedrock_live_and_the_anthropic_notes_at_the_batch_price_only_when_they_batch(tmp_path):
+    batching = routes.load_config(config_file(tmp_path, batch_notes=True))
+    plain = routes.load_config(config_file(tmp_path, batch_notes=False))
+    assert cli.batch_notes(batching, "anthropic") and not cli.batch_notes(batching, "bedrock")
+    assert not cli.batch_notes(plain, "anthropic")
+
+
+def test_the_bedrock_check_makes_no_call_when_the_quotas_read_zero(tmp_path, capsys):
+    from rlm import bedrock_check
+
+    bedrock = FakeBedrock()
+    code = bedrock_check.main(
+        ["--meter", str(tmp_path / "m.jsonl")], gateway=inner_gateway(bedrock=bedrock), reader=lambda region: quota_rows(0.0, 0.0)
+    )
+    assert code == 2 and not bedrock.calls
+    assert "no model call" in capsys.readouterr().out
+
+
+def test_the_bedrock_check_with_a_bearer_key_alone_needs_quotas_confirmed(tmp_path, capsys):
+    from rlm import bedrock_check
+
+    bedrock = FakeBedrock(lambda params, index: message("ok", fresh=12, out=3))
+    meter = str(tmp_path / "m.jsonl")
+    unread = lambda region: None  # noqa: E731
+    assert bedrock_check.main(["--meter", meter], gateway=inner_gateway(bedrock=bedrock), reader=unread) == 2
+    assert not bedrock.calls
+    assert "--quotas-confirmed" in capsys.readouterr().out
+    assert bedrock_check.main(
+        ["--meter", meter, "--quotas-confirmed"], gateway=inner_gateway(bedrock=bedrock), reader=unread
+    ) == 0
+    assert len(bedrock.calls) == 2
+
+
+def test_the_bedrock_check_reads_its_key_from_the_env_file_and_never_prints_it(tmp_path, capsys, monkeypatch):
+    from rlm import bedrock_check
+
+    for name in ("BEDROCK_API_KEY", "AWS_BEARER_TOKEN_BEDROCK", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text("OPENROUTER_API_KEY=not-this-one\nBEDROCK_API_KEY=secret-key-123\n", encoding="utf-8")
+    bedrock = FakeBedrock(lambda params, index: message("ok", fresh=12, out=3))
+    code = bedrock_check.main(
+        ["--meter", str(tmp_path / "m.jsonl"), "--env-file", str(env_file), "--quotas-confirmed"],
+        gateway=inner_gateway(bedrock=bedrock),
+        reader=lambda region: None,
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "secret-key-123" not in out and "BEDROCK_API_KEY" in out
+    import os
+
+    assert os.environ.get("BEDROCK_API_KEY") == "secret-key-123"
+    assert "OPENROUTER_API_KEY" not in out
+    assert env_file.read_text(encoding="utf-8").count("secret-key-123") == 1
+
+
+def test_the_bedrock_check_defaults_to_us_east_1_and_the_us_profile():
+    from rlm import bedrock_check
+
+    args = bedrock_check.parse_args([])
+    assert (args.region, args.profile, args.quotas_confirmed) == ("us-east-1", "us", False)
+    assert bedrock_check.parse_args(["--profile", "global"]).profile == "global"
+
+
+# ---------------------------------------------------------------- issue #166: the projected cost of a room on each route
+
+
+def fake_claude_run(root: Path, name: str, sample: str, notes_in, notes_out, group_in, group_out, groups, writer_in, writer_out):
+    run = root / name
+    run.mkdir(parents=True)
+    (run / "run.json").write_text(json.dumps({"models": {
+        "notes": "claude-code/claude-haiku-5-5", "group": "claude-code/claude-sonnet-5-5",
+        "writer": "claude-code/claude-sonnet-5-5", "write": "both-tree-first"}}), encoding="utf-8")
+    (run / "notes-summary.json").write_text(json.dumps(
+        {"sample": sample, "model": "claude-code/claude-haiku-5-5", "tokens_in": notes_in, "tokens_out": notes_out}), encoding="utf-8")
+    (run / "tree.json").write_text(json.dumps({
+        "model": "claude-code/claude-sonnet-5-5", "budget": 100000, "tokens_in": group_in, "tokens_out": group_out,
+        "groups": [{"tokens": tokens, "calls": 1} for tokens in groups]}), encoding="utf-8")
+    (run / "write-summary.json").write_text(json.dumps(
+        {"sample": sample, "model": "claude-code/claude-sonnet-5-5", "tokens_in": writer_in, "tokens_out": writer_out}),
+        encoding="utf-8")
+    return run
+
+
+def test_the_latest_all_claude_code_run_of_a_room_is_the_one_read(tmp_path):
+    import os
+    import time
+
+    from rlm import room_costs
+
+    old = fake_claude_run(tmp_path / "check", "northwind-a", "northwind", 1, 1, 1, 1, [1], 1, 1)
+    new = fake_claude_run(tmp_path, "northwind-b", "northwind", 2, 2, 2, 2, [2], 2, 2)
+    stamp = time.time()
+    os.utime(old / "run.json", (stamp - 100, stamp - 100))
+    os.utime(new / "run.json", (stamp, stamp))
+    assert room_costs.latest_run(tmp_path, "northwind") == new
+    assert room_costs.latest_run(tmp_path, "atlas") is None
+
+
+def test_a_room_is_priced_on_each_route_from_its_recorded_tokens(tmp_path):
+    from rlm import room_costs, tree
+
+    run = fake_claude_run(tmp_path, "atlas-x", "atlas", 1_000_000, 800_000, 150_000, 20_000, [60_000, 40_000], 300_000, 50_000)
+    found = room_costs.project(run, system_tokens=2_000)
+    budget = room_costs.service_group_budget(2_000)
+    assert budget == int(tree.DEFAULT_WINDOW * tree.MARGIN) - 2_000 - tree.MAX_OUTPUT_TOKENS
+    groups = -(-100_000 // budget)
+    assert found.groups == groups
+    group_in = 150_000 + (groups - 2) * 2_000
+    assert found.group_in == group_in
+
+    def on(prefix, profile, batch=False):
+        return (
+            models.estimate(f"{prefix}/claude-haiku-5-5", 1_000_000, 800_000, batch=batch, profile=profile)
+            + models.estimate(f"{prefix}/claude-sonnet-5-5", group_in, 20_000, profile=profile)
+            + models.estimate(f"{prefix}/claude-sonnet-5-5", 300_000, 50_000, profile=profile)
+        )
+
+    assert found.dollars["bedrock us."] == pytest.approx(on("bedrock", "us"))
+    assert found.dollars["bedrock global."] == pytest.approx(on("bedrock", "global"))
+    assert found.dollars["anthropic"] == pytest.approx(on("anthropic", "us"))
+    assert found.dollars["anthropic, notes batched"] == pytest.approx(on("anthropic", "us", batch=True))
+    assert found.dollars["bedrock global."] < found.dollars["bedrock us."]
+
+
+def test_the_room_cost_table_reads_and_writes_nothing_else(tmp_path, capsys):
+    from rlm import room_costs
+
+    fake_claude_run(tmp_path, "atlas-x", "atlas", 1000, 800, 1500, 200, [1000], 3000, 500)
+    before = sorted(path.name for path in tmp_path.rglob("*"))
+    assert room_costs.main(["--runs", str(tmp_path), "--samples", "atlas"]) == 0
+    out = capsys.readouterr().out
+    assert "| atlas |" in out and "bedrock us." in out
+    assert sorted(path.name for path in tmp_path.rglob("*")) == before

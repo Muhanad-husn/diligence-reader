@@ -1,10 +1,12 @@
-"""Issue #161: the Anthropic API and AWS Bedrock behind the gateway.
+"""Issues #161 and #166: the Anthropic API and AWS Bedrock behind the gateway.
 
 Every test here is free: the Anthropic client, the Bedrock client, the OpenRouter transport and
 the Claude Code runner are fakes, no key is read and nothing is sent. The fakes record every
 request so a test can read what the gateway would have sent.
 """
 
+import io
+import json
 import threading
 from types import SimpleNamespace
 
@@ -24,11 +26,11 @@ from rlm.gateway import (
 from rlm.providers import AnthropicProvider, BedrockProvider
 from test_phase8_command import write_ledger
 
-HAIKU = "anthropic/claude-haiku-4-5"
-HAIKU_55 = "anthropic/claude-haiku-5-5"
+HAIKU = "anthropic/claude-haiku-5-5"
+HAIKU_55 = HAIKU
 BEDROCK_HAIKU_55 = "bedrock/claude-haiku-5-5"
 SONNET = "anthropic/claude-sonnet-5-5"
-BEDROCK_HAIKU = "bedrock/claude-haiku-4-5"
+BEDROCK_HAIKU = BEDROCK_HAIKU_55
 BEDROCK_SONNET = "bedrock/claude-sonnet-5-5"
 MESSAGES = [{"role": "system", "content": "SYSTEM WORDS"}, {"role": "user", "content": "USER WORDS"}]
 
@@ -112,10 +114,38 @@ class FakeAnthropic:
                 )
 
 
-def FakeBedrock(answer=None):
-    """Stands in for anthropic.AnthropicBedrockMantle, which takes the Messages API request of
-    the Anthropic client: answer(params, index) gives the message of each call."""
-    return FakeAnthropic(answer or (lambda params, index: message()))
+def as_body(reply) -> dict:
+    """An Anthropic message as the JSON body bedrock-runtime's InvokeModel returns."""
+    return {
+        "content": [{"type": block.type, "text": getattr(block, "text", None)} for block in reply.content],
+        "usage": {
+            "input_tokens": reply.usage.input_tokens,
+            "output_tokens": reply.usage.output_tokens,
+            "cache_read_input_tokens": reply.usage.cache_read_input_tokens,
+            "cache_creation_input_tokens": reply.usage.cache_creation_input_tokens,
+        },
+        "stop_reason": reply.stop_reason,
+    }
+
+
+class FakeBedrock:
+    """Stands in for boto3's bedrock-runtime client: answer(params, index) gives the message of
+    each call. calls records each request's body with its modelId beside it."""
+
+    def __init__(self, answer=None):
+        self.answer = answer or (lambda params, index: message())
+        self.calls: list[dict] = []
+        self.requests: list[dict] = []
+        self._lock = threading.Lock()
+
+    def invoke_model(self, **kwargs):
+        params = {**json.loads(kwargs["body"]), "modelId": kwargs["modelId"]}
+        with self._lock:
+            self.requests.append(kwargs)
+            self.calls.append(params)
+            index = len(self.calls) - 1
+        reply = self.answer(params, index)
+        return {"body": io.BytesIO(json.dumps(as_body(reply)).encode("utf-8")), "contentType": "application/json"}
 
 
 class NoNetwork(httpx.MockTransport):
@@ -130,7 +160,7 @@ class NoNetwork(httpx.MockTransport):
         raise AssertionError(f"a call reached OpenRouter: {request.url}")
 
 
-def gateway_with(anthropic=None, bedrock=None, region="eu-central-1", transport=None, claude_code=None, **provider) -> Gateway:
+def gateway_with(anthropic=None, bedrock=None, region="us-east-1", transport=None, claude_code=None, profile="us", **provider) -> Gateway:
     """A gateway with no key and no network, its two direct providers on fake clients."""
     return Gateway(
         api_key="",
@@ -138,8 +168,9 @@ def gateway_with(anthropic=None, bedrock=None, region="eu-central-1", transport=
         rate_limit_waits=(),
         claude_code=claude_code,
         anthropic=AnthropicProvider(client=anthropic or FakeAnthropic(), window=0.3, poll=0.0, **provider),
-        bedrock=BedrockProvider(client=bedrock or FakeBedrock(), region=region),
+        bedrock=BedrockProvider(client=bedrock or FakeBedrock(), region=region, profile=profile),
         region=region,
+        profile=profile,
     )
 
 
@@ -234,7 +265,7 @@ def test_the_system_prompt_is_a_cached_block_and_the_rest_are_the_messages():
     gateway_with(client).complete(HAIKU, history, max_tokens=700)
 
     params = client.calls[0]
-    assert params["model"] == "claude-haiku-4-5-20251001"
+    assert params["model"] == "claude-haiku-5-5"
     assert params["max_tokens"] == 700
     assert params["system"] == [
         {"type": "text", "text": "SYSTEM WORDS", "cache_control": {"type": "ephemeral"}}
@@ -246,11 +277,11 @@ def test_the_system_prompt_is_a_cached_block_and_the_rest_are_the_messages():
     ]
 
 
-def test_haiku_is_asked_at_temperature_zero_and_sonnet_5_5_is_sent_none():
+def test_no_5_5_model_is_sent_a_temperature():
     haiku, sonnet = FakeAnthropic(), FakeAnthropic()
     gateway_with(haiku).complete(HAIKU, MESSAGES, max_tokens=100)
     gateway_with(sonnet).complete(SONNET, MESSAGES, max_tokens=100)
-    assert haiku.calls[0]["temperature"] == 0
+    assert "temperature" not in haiku.calls[0]
     assert "temperature" not in sonnet.calls[0]
     assert sonnet.calls[0]["model"] == "claude-sonnet-5-5"
     assert "thinking" not in sonnet.calls[0]
@@ -269,7 +300,8 @@ def test_the_cache_reads_and_writes_count_in_the_tokens_and_the_dollars_of_a_com
     assert completion.tokens_out == 500
     assert completion.cache_read == 4000 and completion.cache_write == 2000
     assert completion.cost == pytest.approx(models.cost(HAIKU, 1000, 500, cache_read=4000, cache_write=2000))
-    assert completion.cost == pytest.approx(0.0064)
+    # (1000 * 0.10 + 500 * 0.50 + 4000 * 0.01 + 2000 * 0.125) / 1e6
+    assert completion.cost == pytest.approx(0.00064)
 
 
 def test_a_reply_cut_off_by_the_cap_or_empty_is_asked_again_once_and_both_draws_are_paid():
@@ -310,15 +342,19 @@ def test_thinking_blocks_are_not_the_reply():
 # ---------------------------------------------------------------- the Bedrock request
 
 
-def test_a_bedrock_call_is_the_messages_request_under_the_bedrock_model_id():
+def test_a_bedrock_call_is_one_invoke_model_on_the_us_inference_profile_with_the_messages_body():
     client = FakeBedrock()
     history = [*MESSAGES, {"role": "assistant", "content": "FIRST"}, {"role": "user", "content": "AGAIN"}]
-    gateway_with(bedrock=client, region="eu-central-1").complete(BEDROCK_HAIKU, history, max_tokens=700)
+    gateway_with(bedrock=client).complete(BEDROCK_HAIKU, history, max_tokens=700)
 
+    request = client.requests[0]
+    assert request["modelId"] == "us.anthropic.claude-haiku-5-5"
+    assert request["contentType"] == "application/json" and request["accept"] == "application/json"
     params = client.calls[0]
-    assert params["model"] == "anthropic.claude-haiku-4-5"
+    assert params["anthropic_version"] == "bedrock-2023-05-31"
+    assert "model" not in params
     assert params["max_tokens"] == 700
-    assert params["temperature"] == 0
+    assert "temperature" not in params
     assert params["system"] == [
         {"type": "text", "text": "SYSTEM WORDS", "cache_control": {"type": "ephemeral"}}
     ]
@@ -329,11 +365,19 @@ def test_a_bedrock_call_is_the_messages_request_under_the_bedrock_model_id():
     ]
 
 
+def test_the_global_profile_is_selectable():
+    client = FakeBedrock()
+    gateway_with(bedrock=client, profile="global").complete(BEDROCK_SONNET, MESSAGES, max_tokens=100)
+    assert client.requests[0]["modelId"] == "global.anthropic.claude-sonnet-5-5"
+    with pytest.raises(ValueError):
+        BedrockProvider(client=FakeBedrock(), profile="eu")
+
+
 @pytest.mark.parametrize(
     "model, sent, effort",
     [
-        (BEDROCK_SONNET, "anthropic.claude-sonnet-5-5", "medium"),
-        (BEDROCK_HAIKU_55, "anthropic.claude-haiku-5-5", "low"),
+        (BEDROCK_SONNET, "us.anthropic.claude-sonnet-5-5", "medium"),
+        (BEDROCK_HAIKU_55, "us.anthropic.claude-haiku-5-5", "low"),
         (SONNET, "claude-sonnet-5-5", "medium"),
         (HAIKU_55, "claude-haiku-5-5", "low"),
     ],
@@ -342,23 +386,29 @@ def test_a_5_5_model_is_sent_no_temperature_and_the_effort_its_claude_code_twin_
     anthropic, bedrock = FakeAnthropic(), FakeBedrock()
     gateway_with(anthropic, bedrock).complete(model, MESSAGES, max_tokens=700)
     params = (anthropic.calls + bedrock.calls)[0]
-    assert params["model"] == sent
+    assert params.get("model", params.get("modelId")) == sent
     assert "temperature" not in params
     assert params["output_config"] == {"effort": effort}
 
 
-def test_haiku_4_5_is_sent_no_effort():
-    client = FakeAnthropic()
-    gateway_with(client).complete(HAIKU, MESSAGES, max_tokens=100)
-    assert "output_config" not in client.calls[0]
+def test_haiku_4_5_is_no_longer_a_model_of_either_route():
+    for model in ("anthropic/claude-haiku-4-5", "bedrock/claude-haiku-4-5"):
+        assert not models.known_direct(model)
+    assert "claude-haiku-4-5" not in models.FAMILIES
 
 
-def test_a_bedrock_completion_carries_its_cache_tokens_and_the_regional_premium():
+def test_a_bedrock_completion_on_the_us_profile_carries_its_cache_tokens_and_the_regional_premium():
     client = FakeBedrock(lambda params, index: message("{}", fresh=1000, out=500, read=4000, write=2000))
-    completion = gateway_with(bedrock=client, region="eu-central-1").complete(BEDROCK_HAIKU, MESSAGES, max_tokens=100)
+    completion = gateway_with(bedrock=client).complete(BEDROCK_HAIKU, MESSAGES, max_tokens=100)
     assert completion.tokens_in == 7000 and completion.tokens_out == 500
     assert completion.cache_read == 4000 and completion.cache_write == 2000
-    assert completion.cost == pytest.approx(0.0064 * 1.10)
+    assert completion.cost == pytest.approx(0.00064 * 1.10)
+
+
+def test_a_bedrock_completion_on_the_global_profile_carries_no_premium():
+    client = FakeBedrock(lambda params, index: message("{}", fresh=1000, out=500, read=4000, write=2000))
+    completion = gateway_with(bedrock=client, profile="global").complete(BEDROCK_HAIKU, MESSAGES, max_tokens=100)
+    assert completion.cost == pytest.approx(0.00064)
 
 
 def test_a_bedrock_reply_cut_off_by_the_cap_is_asked_again_once():
@@ -368,9 +418,21 @@ def test_a_bedrock_reply_cut_off_by_the_cap_is_asked_again_once():
     assert completion.text == '{"a": 1}' and completion.tokens_out == 50 and len(client.calls) == 2
 
 
-def test_the_bedrock_client_is_the_mantle_client_of_the_region():
-    provider = BedrockProvider(region="eu-west-1")
-    assert provider.client_kwargs() == {"aws_region": "eu-west-1", "timeout": 1800.0, "max_retries": 3}
+def test_the_bedrock_client_is_bedrock_runtime_in_us_east_1_by_default():
+    assert models.DEFAULT_REGION == "us-east-1"
+    assert models.DEFAULT_PROFILE == "us"
+    provider = BedrockProvider()
+    assert provider.client_kwargs()["service_name"] == "bedrock-runtime"
+    assert provider.client_kwargs()["region_name"] == "us-east-1"
+    assert BedrockProvider(region="us-west-2").client_kwargs()["region_name"] == "us-west-2"
+
+
+def test_the_bedrock_key_is_read_from_bedrock_api_key_else_aws_bearer_token_bedrock():
+    from rlm.providers import bedrock_bearer
+
+    assert bedrock_bearer({"BEDROCK_API_KEY": "k1", "AWS_BEARER_TOKEN_BEDROCK": "k2"}) == "k1"
+    assert bedrock_bearer({"AWS_BEARER_TOKEN_BEDROCK": "k2"}) == "k2"
+    assert bedrock_bearer({}) is None
 
 
 # ---------------------------------------------------------------- the prices of the pricing page
@@ -395,6 +457,12 @@ def test_haiku_5_5_is_priced_by_the_length_of_its_prompt():
 def test_haiku_5_5_in_a_batch_and_on_bedrock():
     assert models.cost(HAIKU_55, 1000, 1000, batch=True) == pytest.approx((1000 * 0.10 + 1000 * 0.50) / 2e6)
     assert models.cost(BEDROCK_HAIKU_55, 1000, 1000) == pytest.approx((1000 * 0.10 + 1000 * 0.50) * 1.10 / 1e6)
+    assert models.cost(BEDROCK_HAIKU_55, 1000, 1000, profile="global") == pytest.approx((1000 * 0.10 + 1000 * 0.50) / 1e6)
+    assert models.estimate(B_SONNET_ID, 1000, 1000, profile="us") == pytest.approx(12_000 * 1.10 / 1e6)
+    assert models.estimate(B_SONNET_ID, 1000, 1000, profile="global") == pytest.approx(12_000 / 1e6)
+
+
+B_SONNET_ID = "bedrock/claude-sonnet-5-5"
 
 
 # ---------------------------------------------------------------- failures stop a run the way a status does
@@ -442,9 +510,17 @@ class NoCredentialsError(Exception):
     """Named as botocore names the failure of finding no AWS credentials."""
 
 
+class ClientError(Exception):
+    """Shaped as botocore's ClientError: the status is in the response metadata."""
+
+    def __init__(self, status, code):
+        super().__init__(f"An error occurred ({code})")
+        self.response = {"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}}
+
+
 def test_a_bedrock_access_denied_and_missing_credentials_stop_the_run_as_a_refused_key():
     def denied(params, index):
-        raise StatusError(403, "not allowed")
+        raise ClientError(403, "AccessDeniedException")
 
     with pytest.raises(ProviderError) as raised:
         gateway_with(bedrock=FakeBedrock(denied)).complete(BEDROCK_HAIKU, MESSAGES, max_tokens=100)
@@ -460,7 +536,7 @@ def test_a_bedrock_access_denied_and_missing_credentials_stop_the_run_as_a_refus
 
 def test_a_throttled_bedrock_call_is_rate_limited():
     def throttled(params, index):
-        raise StatusError(429, "slow")
+        raise ClientError(429, "ThrottlingException")
 
     with pytest.raises(ProviderError) as raised:
         gateway_with(bedrock=FakeBedrock(throttled)).complete(BEDROCK_HAIKU, MESSAGES, max_tokens=100)
@@ -480,9 +556,9 @@ def test_an_anthropic_call_is_booked_with_its_real_tokens_and_its_cache_priced_d
     row = ledger.rows()[-1]
     assert row["model"] == HAIKU
     assert (row["tokens_in"], row["tokens_out"]) == (62000, 3000)
-    # (2000 * 1 + 3000 * 5 + 40000 * 0.10 + 20000 * 1.25) / 1e6
-    assert row["dollars"] == pytest.approx(0.046)
-    assert row["balance"] == pytest.approx(50 - 0.046)
+    # (2000 * 0.10 + 3000 * 0.50 + 40000 * 0.01 + 20000 * 0.125) / 1e6
+    assert row["dollars"] == pytest.approx(0.0046)
+    assert row["balance"] == pytest.approx(50 - 0.0046)
 
 
 def test_a_bedrock_call_is_booked_at_the_regions_rates(tmp_path):
@@ -492,7 +568,7 @@ def test_a_bedrock_call_is_booked_at_the_regions_rates(tmp_path):
         batch.record(gateway_with(bedrock=client).complete(BEDROCK_HAIKU, MESSAGES, max_tokens=3000))
     row = ledger.rows()[-1]
     assert row["model"] == BEDROCK_HAIKU
-    assert row["dollars"] == pytest.approx(0.046 * 1.10, abs=1e-4)
+    assert row["dollars"] == pytest.approx(0.0046 * 1.10, abs=1e-5)
 
 
 def test_the_estimate_of_a_direct_batch_is_printed_before_the_call_and_the_cap_still_refuses(tmp_path, capsys):
@@ -513,7 +589,7 @@ def test_a_meter_counts_a_direct_call_at_its_real_dollars():
     gateway = gateway_with(client)
     with meter.batch("room", 8, HAIKU, 7000, 500) as batch:
         batch.record(gateway.complete(HAIKU, MESSAGES, max_tokens=500))
-    assert meter.dollars == pytest.approx(0.0064)
+    assert meter.dollars == pytest.approx(0.00064)
     assert meter.tokens_in == 7000
 
 
@@ -558,9 +634,9 @@ def test_a_batched_request_is_the_live_request_with_the_system_block_cached():
     client = FakeAnthropic(echo)
     submit_together(gateway_with(client), 2)
     params = client.batches_made[0][0]["params"]
-    assert params["model"] == "claude-haiku-4-5-20251001"
+    assert params["model"] == "claude-haiku-5-5"
     assert params["max_tokens"] == 500
-    assert params["temperature"] == 0
+    assert "temperature" not in params
     assert params["system"][0]["cache_control"] == {"type": "ephemeral"}
 
 
