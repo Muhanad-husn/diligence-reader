@@ -56,8 +56,10 @@ configuration funds (rlm.routes), the route is chosen by its rule, every task is
 the stages call through rlm.service.ServiceGateway, which counts, caps and meters each call to
 the client and never pays for one twice. The notes go through the Message Batches API where the
 run is on the Anthropic API and the configuration says batch_notes. run.json names the client
-and the route. A run with no funded route stops on no-route, a call past a cap on cap-reached,
-and a call too large for the service on input-too-large, each before that call is sent.
+and the route. Before a run takes Bedrock, the quotas of its 5.5 models are read (rlm.quotas);
+a Bedrock whose quotas do not pass is not taken, and the run goes to the next route allowed, or
+stops. A run with no funded route stops on no-route, a call past a cap on cap-reached, and a
+call too large for the service on input-too-large, each before that call is sent.
 """
 
 from __future__ import annotations
@@ -77,7 +79,7 @@ from rlm import dossier as dossier_stage
 from rlm import export as export_stage
 from rlm import ingest as ingest_stage
 from rlm import map as map_stage
-from rlm import models, routes, service, settings
+from rlm import models, quotas, routes, service, settings
 from rlm import notes as notes_stage
 from rlm import pick as pick_stage
 from rlm import tree as tree_stage
@@ -249,6 +251,7 @@ def estimate(
     notes_left: bool,
     write_left: bool,
     chosen: settings.Settings | None = None,
+    profile: str = models.DEFAULT_PROFILE,
 ) -> Estimate:
     """Prices the model stages still to run, each at its own model, from what ingest has written.
 
@@ -258,8 +261,8 @@ def estimate(
     tokens in groups the model's window allows and writes the findings it keeps. The report is the instructions and the room's brief plus the digest's
     rows of DIGEST_ROW_TOKENS, and the writer's reply cap back, as often as the writer calls:
     once, or FULL_WRITER_CALLS times for a writer in full. An OpenRouter model outside PRICES is
-    priced at its listed rate and a Claude Code model at zero. chosen is the settings, else the
-    saved ones.
+    priced at its listed rate and a Claude Code model at zero, a Bedrock model with its inference
+    profile's premium. chosen is the settings, else the saved ones.
     """
     chosen = chosen if chosen is not None else settings.current()
     sections = notes_stage.read_sections(run_dir)
@@ -278,6 +281,7 @@ def estimate(
                 chosen.notes,
                 round(notes_tokens * NOTES_BILLED_IN),
                 round(notes_tokens * NOTES_BILLED_OUT),
+                profile=profile,
             ),
         }
     group_tokens = 0
@@ -295,6 +299,7 @@ def estimate(
                     chosen.group,
                     group_tokens,
                     min(findings * TOKENS_PER_FINDING, groups * tree_stage.MAX_OUTPUT_TOKENS),
+                    profile=profile,
                 ),
             }
     write_tokens = 0
@@ -307,7 +312,7 @@ def estimate(
         tasks["writer"] = {
             "model": chosen.writer,
             "dollars": price(
-                chosen.writer, write_tokens * calls, write_stage.reply_cap(chosen.writer)
+                chosen.writer, write_tokens * calls, write_stage.reply_cap(chosen.writer), profile=profile
             ),
         }
     return Estimate(
@@ -471,9 +476,31 @@ def route_estimates(
     for route, status in config.funding.items():
         if status == routes.OFF:
             continue
-        priced = estimate(room, run_dir, notes_left, write_left, settings.on_route(chosen, route))
+        priced = estimate(room, run_dir, notes_left, write_left, settings.on_route(chosen, route), config.bedrock_profile)
         found[route] = (batch_priced(priced) if batch_notes(config, route) else priced).dollars
     return found
+
+
+def bedrock_gated(allowed: list[str], chosen: settings.Settings, config: routes.RouteConfig) -> list[str]:
+    """The routes allowed, less Bedrock where its quotas do not pass the gate. Raises
+    RouteRefused where none is left."""
+    if models.BEDROCK not in allowed:
+        return allowed
+    on_bedrock = settings.on_route(chosen, models.BEDROCK)
+    gate = quotas.gate(
+        [on_bedrock.task(task) for task in settings.used_tasks(on_bedrock)],
+        config.bedrock_profile,
+        config.region,
+        config.bedrock_quotas_confirmed,
+    )
+    for line in gate.lines:
+        print(line)
+    if gate.ok:
+        return allowed
+    left = [route for route in allowed if route != models.BEDROCK]
+    if not left:
+        raise routes.RouteRefused("Bedrock is the only route allowed and its quotas did not pass: " + "; ".join(gate.lines))
+    return left
 
 
 def batch_notes(config: routes.RouteConfig, route: str) -> bool:
@@ -548,7 +575,7 @@ def run(args: argparse.Namespace, gateway: Gateway | None, ledger: Ledger | None
         write_left = not done("write", run_dir)
         if in_service:
             estimates = route_estimates(room, run_dir, notes_left, write_left, chosen, config)
-            allowed = routes.allowed(config, estimates)
+            allowed = bedrock_gated(routes.allowed(config, estimates), chosen, config)
             state.route = allowed[0]
             chosen = settings.on_route(chosen, state.route)
             state.models = chosen.to_dict()
@@ -558,7 +585,10 @@ def run(args: argparse.Namespace, gateway: Gateway | None, ledger: Ledger | None
             )
         if notes_left or write_left:
             state.stage = "notes" if notes_left else "write"
-            found = estimate(room, run_dir, notes_left, write_left, chosen)
+            found = estimate(
+                room, run_dir, notes_left, write_left, chosen,
+                config.bedrock_profile if in_service else models.DEFAULT_PROFILE,
+            )
             if in_service and batch_notes(config, state.route):
                 found = batch_priced(found)
             state.estimate = round(found.dollars, 6)
@@ -568,6 +598,7 @@ def run(args: argparse.Namespace, gateway: Gateway | None, ledger: Ledger | None
         if in_service:
             inner = gateway if gateway is not None else Gateway()
             inner.region = config.region
+            inner.profile = config.bedrock_profile
             gateway = service.ServiceGateway(
                 inner,
                 client=state.client,

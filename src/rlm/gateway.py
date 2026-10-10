@@ -337,15 +337,16 @@ def price(
     tokens_in: int,
     tokens_out: int,
     batch: bool = False,
-    region: str = models.DEFAULT_REGION,
+    profile: str = models.DEFAULT_PROFILE,
 ) -> float:
     """Prices a call at its rate: the PRICES rate or the listed rate of an OpenRouter model, the
-    plain input and output rate of a direct model with the batch discount and the region's
-    premium where they apply, a Claude Code model at zero. Raises KeyError for a model in none."""
+    plain input and output rate of a direct model with the batch discount and the Bedrock
+    profile's premium where they apply, a Claude Code model at zero. Raises KeyError for a model
+    in none."""
     if model in CLAUDE_CODE_MODELS:
         return 0.0
     if models.known_direct(model):
-        return models.estimate(model, tokens_in, tokens_out, batch=batch, region=region)
+        return models.estimate(model, tokens_in, tokens_out, batch=batch, profile=profile)
     rate_in, rate_out = PRICES[model] if model in PRICES else LIVE_PRICES[model]
     return tokens_in * rate_in / 1_000_000 + tokens_out * rate_out / 1_000_000
 
@@ -559,7 +560,8 @@ class Gateway:
 
     The OpenRouter key is api_key, else OPENROUTER_API_KEY, and may be empty: a run that names
     no OpenRouter model needs none. The Anthropic key is anthropic_key, else ANTHROPIC_API_KEY.
-    Bedrock takes the standard AWS credential chain and calls in region.
+    Bedrock takes the Bedrock API key or the standard AWS credential chain and calls in region
+    through the inference profile profile.
     """
 
     def __init__(
@@ -573,8 +575,10 @@ class Gateway:
         bedrock=None,
         anthropic_key: str | None = None,
         region: str = models.DEFAULT_REGION,
+        profile: str = models.DEFAULT_PROFILE,
     ):
         self.claude_code = claude_code or ClaudeCode()
+        self.profile = models.check_profile(profile)
         self.api_key = api_key if api_key is not None else os.environ.get("OPENROUTER_API_KEY", "")
         self.base_url = base_url.rstrip("/")
         self.rate_limit_waits = tuple(rate_limit_waits)
@@ -596,7 +600,7 @@ class Gateway:
                     self._anthropic = providers.AnthropicProvider(api_key=self._anthropic_key)
                 return self._anthropic
             if self._bedrock is None:
-                self._bedrock = providers.BedrockProvider(region=self.region)
+                self._bedrock = providers.BedrockProvider(region=self.region, profile=self.profile)
             return self._bedrock
 
     def models(self) -> dict[str, tuple[float, float]]:

@@ -1,18 +1,20 @@
-"""The two direct providers behind the gateway: the Anthropic API and Claude in Amazon Bedrock.
+"""The two direct providers behind the gateway: the Anthropic API and Amazon Bedrock.
 
 Gateway.complete sends an `anthropic/` id to AnthropicProvider and a `bedrock/` id to
-BedrockProvider; nothing else calls them. Both speak the Messages API: Bedrock serves it at its
-bedrock-mantle endpoint through the SDK's AnthropicBedrockMantle client, so the two send the
-same request under their own model id. Each draw is one request. It comes back as a Draw: the
-reply text, the tokens its usage reports split as the provider splits them, why it stopped and
-the dollars it cost at the rates of rlm.models, cache reads and writes and the batch discount
-included. The gateway asks again once where a draw has no reply, as it does for OpenRouter.
+BedrockProvider; nothing else calls them. Both send the Messages API body: the Anthropic API
+through its SDK, Bedrock through boto3's bedrock-runtime InvokeModel under the inference
+profile's id (`us.` by default, `global.` selectable), with Bedrock's anthropic_version in the
+body. The mantle endpoint does not serve the 5.5 models to this account (issue #166). Each
+draw is one request. It comes back as a Draw: the reply text, the tokens its usage reports split
+as the provider splits them, why it stopped and the dollars it cost at the rates of rlm.models,
+cache reads and writes, the batch discount and the Bedrock profile's premium included. The
+gateway asks again once where a draw has no reply, as it does for OpenRouter.
 
 The system message is the one fixed block of a request: the instructions that every call of a
 stage repeats. It is sent as a cached block (cache_control), so a call after the first reads it
-at the cache read rate. A provider caches a prefix only once it holds the model's minimum, 4096
-tokens on Haiku 4.5 and 512 on the 5.5 models; a shorter block is sent the same and is not
-cached, and costs nothing extra.
+at the cache read rate. A provider caches a prefix only once it holds the model's minimum, 512
+tokens on the 5.5 models; a shorter block is sent the same and is not cached, and costs nothing
+extra.
 
 A reply is the text blocks of the answer. Thinking blocks are not the reply, though their tokens
 are billed as output and counted so. A 5.5 model refuses a temperature, so it is sent none, and
@@ -21,7 +23,7 @@ is asked for the effort its Claude Code twin runs at: Sonnet 5.5 medium, Haiku 5
 for it.
 
 The Message Batches API serves notes on an anthropic/ id when the run asks for a batch; Bedrock
-has no batches. A call sent as a batch waits in BatchQueue until no call has joined it for
+has no batch for the 5.5 models, so a Bedrock call is always live. A call sent as a batch waits in BatchQueue until no call has joined it for
 `window` seconds, is then sent in one batch with every call that waited with it, and returns
 when the batch has ended. The first asks of a whole pass of notes therefore go as one batch and
 the re-asks as a second. A request the batch did not answer, errored, expired or canceled, is
@@ -29,12 +31,14 @@ not billed and is a draw with no reply.
 
 A failure of either provider that carries an HTTP status is raised as ProviderError with the
 status, which is what lets a refused key or an empty account stop the run on its code. Bedrock
-with no AWS credentials found is a refused key.
+with no key and no AWS credentials found is a refused key. The Bedrock key is read from
+BEDROCK_API_KEY, else AWS_BEARER_TOKEN_BEDROCK, and never written anywhere.
 """
 
 from __future__ import annotations
 
 import itertools
+import json
 import os
 import threading
 import time
@@ -223,6 +227,7 @@ class MessagesProvider:
     its requests carry. The client is injectable so a test can fake it."""
 
     name = ""
+    profile = models.DEFAULT_PROFILE
 
     def __init__(self, client=None):
         self._client = client
@@ -280,7 +285,7 @@ class MessagesProvider:
             cache_write=written,
             tokens_out=out,
             stop=CUT_OFF if stop == "max_tokens" else stop,
-            cost=models.cost(model, fresh, out, read, written, batch=batch),
+            cost=models.cost(model, fresh, out, read, written, batch=batch, profile=self.profile),
             seconds=time.monotonic() - started,
         )
 
@@ -338,29 +343,84 @@ class AnthropicProvider(MessagesProvider):
         return outcome.message
 
 
+def bedrock_bearer(env: dict | None = None) -> str | None:
+    """The Bedrock API key: BEDROCK_API_KEY, where the founder keeps it, else
+    AWS_BEARER_TOKEN_BEDROCK, the name boto3 reads. None where neither is set."""
+    env = os.environ if env is None else env
+    for name in ("BEDROCK_API_KEY", "AWS_BEARER_TOKEN_BEDROCK"):
+        value = (env.get(name) or "").strip()
+        if value:
+            return value
+    return None
+
+
+# The key of a Bedrock request that carries its profile id beside the body, never in it.
+MODEL_ID = "_model_id"
+
+
 class BedrockProvider(MessagesProvider):
-    """Draws from Claude in Amazon Bedrock through the SDK's AnthropicBedrockMantle client, in
-    region, on the standard AWS credential chain or AWS_BEARER_TOKEN_BEDROCK."""
+    """Draws from Amazon Bedrock through boto3's bedrock-runtime client: one InvokeModel call per
+    draw, the Messages API body with Bedrock's anthropic_version, the model id the inference
+    profile's id in region. The Bedrock API key (bedrock_bearer) is handed to boto3 through
+    AWS_BEARER_TOKEN_BEDROCK in this process; without one, boto3's standard credential chain
+    signs the call. Bedrock has no batches for the 5.5 models, so every call is live."""
 
     name = "bedrock"
 
-    def __init__(self, client=None, region: str = models.DEFAULT_REGION):
+    # The anthropic_version a Messages API body on bedrock-runtime carries.
+    ANTHROPIC_VERSION = "bedrock-2023-05-31"
+
+    def __init__(self, client=None, region: str = models.DEFAULT_REGION, profile: str = models.DEFAULT_PROFILE):
         super().__init__(client)
         self.region = region
+        self.profile = models.check_profile(profile)
 
     def client_kwargs(self) -> dict:
-        """What the Mantle client is built with."""
-        return {"aws_region": self.region, "timeout": TIMEOUT_SECONDS, "max_retries": 3}
+        """What the bedrock-runtime client is built with."""
+        return {"service_name": "bedrock-runtime", "region_name": self.region}
 
     def build(self):
-        """The Mantle client of the region. Raises ProviderError 401 where it cannot be built,
-        which is no credentials or no region."""
-        from anthropic import AnthropicBedrockMantle
+        """The bedrock-runtime client of the region, with the Bedrock API key where there is one."""
+        import boto3
+        from botocore.config import Config
 
-        try:
-            return AnthropicBedrockMantle(**self.client_kwargs())
-        except Exception as exc:
-            raise ProviderError(401, f"bedrock: the client could not be built: {exc}") from exc
+        bearer = bedrock_bearer()
+        if bearer and not os.environ.get("AWS_BEARER_TOKEN_BEDROCK"):
+            os.environ["AWS_BEARER_TOKEN_BEDROCK"] = bearer
+        return boto3.client(
+            **self.client_kwargs(),
+            config=Config(read_timeout=TIMEOUT_SECONDS, connect_timeout=30, retries={"max_attempts": 4, "mode": "standard"}),
+        )
 
     def model_id(self, model: str) -> str:
-        return models.bedrock_model_id(model)
+        return models.bedrock_model_id(model, self.profile)
+
+    def request(self, model: str, messages: list[dict], max_tokens: int) -> dict:
+        """The InvokeModel call: the Messages API body without its model, with anthropic_version,
+        and the profile id it goes to under MODEL_ID."""
+        body = request(model, self.model_id(model), messages, max_tokens)
+        model_id = body.pop("model")
+        return {MODEL_ID: model_id, "anthropic_version": self.ANTHROPIC_VERSION, **body}
+
+    def submit(self, params: dict, batch: bool):
+        """One InvokeModel call and its reply, read into the shape of an Anthropic message."""
+        body = dict(params)
+        model_id = body.pop(MODEL_ID)
+        response = self.client().invoke_model(
+            modelId=model_id,
+            body=json.dumps(body),
+            contentType="application/json",
+            accept="application/json",
+        )
+        body = json.loads(response["body"].read())
+        usage = body.get("usage") or {}
+        return SimpleNamespace(
+            content=[SimpleNamespace(type=block.get("type"), text=block.get("text")) for block in body.get("content") or []],
+            usage=SimpleNamespace(
+                input_tokens=usage.get("input_tokens", 0),
+                output_tokens=usage.get("output_tokens", 0),
+                cache_read_input_tokens=usage.get("cache_read_input_tokens", 0),
+                cache_creation_input_tokens=usage.get("cache_creation_input_tokens", 0),
+            ),
+            stop_reason=body.get("stop_reason"),
+        )

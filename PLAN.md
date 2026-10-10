@@ -252,17 +252,19 @@ stands at the prices of its day.
 
 **Client rooms, the private service (founder's decisions of 2026-10-06, 2026-10-09 and
 2026-10-10).** A client room runs all on Claude: Haiku 5.5 for the notes and Sonnet 5.5 for the
-group step and the writer, the client preset, on one of two routes: the Anthropic API or Claude
-in Amazon Bedrock (the Messages API at Bedrock's bedrock-mantle endpoint). The ids are
-`anthropic/<model>` and `bedrock/<model>`, kept in `src/rlm/models.py`, which refuses any other.
-Bedrock ids, from Anthropic's Bedrock page of 2026-10-10: `anthropic.claude-haiku-5-5`,
-`anthropic.claude-sonnet-5-5`, `anthropic.claude-haiku-4-5`. Per million tokens, Anthropic's
-pricing page of 2026-10-10: Haiku 5.5 is $0.10 in and $0.50 out, a cache read $0.01 and a five
-minute cache write $0.125, for a prompt of up to 100,000 tokens, and five times each above it;
-Sonnet 5.5 is $2 in and $10 out, $0.10 and $2.50; Haiku 4.5 is $1 and $5, $0.10 and $1.25. The
-Message Batches API takes half off every rate, on the Anthropic API only, and stacks with caching.
-A Bedrock call is booked with the ten percent premium of a regional endpoint until the AWS bill
-says otherwise.
+group step and the writer, the client preset, on one of two routes: the Anthropic API or Amazon
+Bedrock. The ids are `anthropic/<model>` and `bedrock/<model>`, kept in `src/rlm/models.py`,
+which refuses any other. Bedrock (issue #166): region us-east-1, bedrock-runtime and not the
+mantle endpoint, and the 5.5 models only through inference profiles, `us.anthropic.claude-haiku-5-5`
+and `us.anthropic.claude-sonnet-5-5` by default, `global.` selectable. Per million tokens,
+Anthropic's pricing page of 2026-10-10: Haiku 5.5 is $0.10 in and $0.50 out, a cache read $0.01
+and a five minute cache write $0.125, for a prompt of up to 100,000 tokens, and five times each
+above it; Sonnet 5.5 is $2 in and $10 out, $0.10 and $2.50. The Message Batches API takes half off
+every rate, on the Anthropic API only; Bedrock has no batch for the 5.5 models. The same page
+puts a ten percent premium on a regional endpoint over a global one, so a `us.` call is booked
+at 1.10 times these rates and a `global.` call at these rates, until the AWS bill says otherwise.
+No Bedrock call is made unless the 5.5 quotas read above zero, or, where a Bedrock API key alone
+cannot read them, the founder confirms them (`bedrock_quotas_confirmed`).
 
 Each run takes the route funded that day: a credit-funded route first, the cheaper of two for
 that run, and a self-paid route only with the founder's yes (`allow_self_paid`, off by default).
@@ -273,9 +275,11 @@ route, tokens and price; a call that could pass its client's cap or the global c
 before it is sent; a call is never sent or booked twice across a retry, a rerun or a fallback;
 no call carries more than 100,000 input tokens. Claude Code is never served by the service image.
 
-The one real Bedrock check, once the key is set: `python -m rlm.bedrock_check`, one small call
-per Bedrock id, each printed with its input tokens and worst case before it is sent, under a
-hard $1 total on its own meter.
+The one real Bedrock check, once AWS has raised the quotas: `python -m rlm.bedrock_check
+--env-file D:\RLM\.env --quotas-confirmed`, one small call per Bedrock id in us-east-1, each
+printed with its input tokens and worst case before it is sent, under a hard $1 total on its own
+meter. `python -m rlm.room_costs --runs D:\RLM\runs` prices each test room on each route from
+its recorded Claude Code tokens, with no call.
 
 What one full note pass on sample 1 cost at the prices of 2026-09-06 (about 90k tokens in, about
 60k out

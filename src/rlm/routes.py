@@ -14,13 +14,17 @@ The routes allowed, in that order, are also the fallbacks: a call a route refuse
 next one allowed, never to one the rule leaves out.
 
 The same file holds the caps in dollars, per client and in all, which rlm.service enforces
-before each call; the meter file every call is booked to; the Bedrock region; and whether the
-notes go through the Message Batches API when the run is on the Anthropic API.
+before each call; the meter file every call is booked to; the Bedrock region and inference
+profile (us or global); whether the founder has confirmed the Bedrock quotas where a Bedrock
+API key alone cannot read them (rlm.quotas); and whether the notes go through the Message
+Batches API when the run is on the Anthropic API.
 
     {
       "funding": {"bedrock": "credits", "anthropic": "self"},
       "allow_self_paid": false,
-      "region": "eu-central-1",
+      "region": "us-east-1",
+      "bedrock_profile": "us",
+      "bedrock_quotas_confirmed": false,
       "batch_notes": true,
       "caps": {"global": 200.0, "default_client": 25.0, "clients": {"acme": 50.0}},
       "meter": "/app/runs/meter.jsonl"
@@ -75,6 +79,8 @@ class RouteConfig:
     batch_notes: bool
     caps: Caps
     meter: Path
+    bedrock_profile: str = models.DEFAULT_PROFILE
+    bedrock_quotas_confirmed: bool = False
 
 
 def _cap(value, name: str) -> float:
@@ -104,6 +110,12 @@ def parse_config(data: object, base: Path | None = None) -> RouteConfig:
     region = data.get("region", models.DEFAULT_REGION)
     if not isinstance(region, str) or not region.strip():
         raise RouteRefused("region is the name of an AWS region")
+    profile = data.get("bedrock_profile", models.DEFAULT_PROFILE)
+    if profile not in models.BEDROCK_PROFILES:
+        raise RouteRefused(f"bedrock_profile is one of {', '.join(models.BEDROCK_PROFILES)}, not {profile!r}")
+    confirmed = data.get("bedrock_quotas_confirmed", False)
+    if not isinstance(confirmed, bool):
+        raise RouteRefused("bedrock_quotas_confirmed is true or false")
     caps = data.get("caps", {})
     if not isinstance(caps, dict):
         raise RouteRefused("caps is one JSON object")
@@ -128,6 +140,8 @@ def parse_config(data: object, base: Path | None = None) -> RouteConfig:
         batch_notes=batch_notes,
         caps=found_caps,
         meter=meter_path,
+        bedrock_profile=profile,
+        bedrock_quotas_confirmed=confirmed,
     )
 
 

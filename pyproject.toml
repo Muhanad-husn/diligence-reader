@@ -17,7 +17,8 @@ dependencies = [
     "uvicorn>=0.54,<0.55",
     "ag-ui-protocol==1.0.0",
     "python-multipart>=0.0.32,<0.1",
-    "anthropic[bedrock]>=1.13,<2",
+    "anthropic>=1.13,<2",
+    "boto3>=1.42,<2",
 ]
 
 license = "Apache-2.0"

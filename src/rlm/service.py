@@ -76,17 +76,17 @@ def count_input_tokens(messages: list[dict]) -> int:
     return math.ceil(sum(len(message["content"]) for message in messages) / CHARS_PER_TOKEN)
 
 
-def worst_case(model: str, tokens_in: int, max_tokens: int, batch: bool = False) -> float:
+def worst_case(
+    model: str, tokens_in: int, max_tokens: int, batch: bool = False, profile: str = models.DEFAULT_PROFILE
+) -> float:
     """The most one call can cost: MAX_DRAWS draws, each its input at the dearer of the input
     and the cache write rate and its whole reply cap at the output rate, at the rates of a
-    prompt of that length, the batch discount and the Bedrock premium applied."""
+    prompt of that length, the batch discount and the Bedrock profile's premium applied."""
     rates = models.rates_for(model, tokens_in)
     one = (tokens_in * max(rates.input, rates.cache_write) + max_tokens * rates.output) / 1_000_000
     if batch:
         one *= 1 - models.BATCH_DISCOUNT
-    if models.provider_of(model) == models.BEDROCK:
-        one *= models.BEDROCK_PREMIUM
-    return MAX_DRAWS * one
+    return MAX_DRAWS * one * models.route_factor(model, profile)
 
 
 def call_key(client: str, run: str, model: str, messages: list[dict], max_tokens: int, json: bool) -> str:
@@ -327,7 +327,7 @@ class ServiceGateway:
             except KeyError:
                 continue
             on_batch = batch and route == models.ANTHROPIC
-            worst = worst_case(sent, tokens, max_tokens, on_batch)
+            worst = worst_case(sent, tokens, max_tokens, on_batch, self.config.bedrock_profile)
             print(f"call: {tokens} input tokens counted, up to ${worst:.6f} on {sent} for {self.client}")
             hold_id = self.book.hold(self.client, self.run, key, route, sent, worst, self.config.caps)
             hold = {"hold": hold_id, "client": self.client, "run": self.run, "call": key, "route": route, "model": sent}

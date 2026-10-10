@@ -1,7 +1,7 @@
 """The models a task may run on, by provider, and what a token of each costs.
 
 A model id names its provider by its prefix. `claude-code/<model>` runs on headless Claude
-Code. `bedrock/<model>` runs on Claude in Amazon Bedrock, the Messages API Bedrock serves.
+Code. `bedrock/<model>` runs on Amazon Bedrock's bedrock-runtime through an inference profile.
 `anthropic/<model>` runs on the Anthropic API when the id is one of ANTHROPIC_IDS. Every other
 id is an OpenRouter id, which is checked against OpenRouter's own model list, so an
 `anthropic/` id that ANTHROPIC_IDS does not carry is read as an OpenRouter id and refused there
@@ -11,18 +11,19 @@ The two direct providers keep a small table each. An id outside the table is ref
 call is made, so a misspelt id costs nothing. The same Claude has one id on each provider, and
 route_model turns one into the other.
 
-Prices are per million tokens, from Anthropic's pricing page read on 2026-10-10. Haiku 4.5 is
-$1 in and $5 out, a cache read $0.10 and a five minute cache write $1.25. Sonnet 5.5 is $2 in
-and $10 out, a cache read $0.10, a twentieth of its input rate, and a write $2.50. Haiku 5.5 is
-$0.10 in and $0.50 out, a cache read $0.01 and a write $0.125, for a prompt of up to 100,000
-tokens counting its cache reads and writes; over that, every rate is five times as much. The
-Message Batches API takes half off every rate and stacks with caching.
+Prices are per million tokens, from Anthropic's pricing page read on 2026-10-10. Sonnet 5.5 is
+$2 in and $10 out, a cache read $0.10, a twentieth of its input rate, and a five minute cache
+write $2.50. Haiku 5.5 is $0.10 in and $0.50 out, a cache read $0.01 and a write $0.125, for a
+prompt of up to 100,000 tokens counting its cache reads and writes; over that, every rate is five
+times as much. The Message Batches API takes half off every rate and stacks with caching; it is
+the Anthropic API's alone, since Bedrock has no batch for the 5.5 models (issue #166).
 
-Bedrock: the model ids are those of Anthropic's page on Claude in Amazon Bedrock read the same
-day. A regional endpoint carries a ten percent premium over the global one. The service calls
-the endpoint of one region, so every Bedrock call is priced with the premium, which keeps a cap
-from being under; the AWS bill is the authority, and the Bedrock check of rlm.bedrock_check
-shows what the meter books for one call per id.
+Bedrock (issue #166): region us-east-1, and the 5.5 models answer only through an inference
+profile, `us.anthropic.claude-haiku-5-5` and `us.anthropic.claude-sonnet-5-5`, with `global.`
+selectable. The same pricing page says a regional or multi-region endpoint carries a ten percent
+premium over a global one for Claude 4.5 models and later, and Anthropic's Bedrock page names the
+`us.` prefix a regional endpoint: a `us.` call is booked at Anthropic's rate times 1.10 and a
+`global.` call at Anthropic's rate. The AWS bill is the authority.
 """
 
 from __future__ import annotations
@@ -38,13 +39,15 @@ OPENROUTER = "openrouter"
 ROUTES = (ANTHROPIC, BEDROCK)
 
 # The region Bedrock calls go to when the configuration names none.
-DEFAULT_REGION = "eu-central-1"
+DEFAULT_REGION = "us-east-1"
 
 # What the Message Batches API takes off every rate.
 BATCH_DISCOUNT = 0.5
 
-# What a Bedrock call costs over Anthropic's rate: the regional endpoint's premium.
-BEDROCK_PREMIUM = 1.10
+# The inference profiles a Bedrock call may go through, each with what it costs over Anthropic's
+# rate: us. is a regional endpoint and carries the ten percent premium, global. carries none.
+BEDROCK_PROFILES = {"us": 1.10, "global": 1.0}
+DEFAULT_PROFILE = "us"
 
 
 @dataclass(frozen=True)
@@ -78,7 +81,6 @@ class Family:
 
 
 FAMILIES: dict[str, Family] = {
-    "claude-haiku-4-5": Family(Rates(1.0, 5.0, 0.10, 1.25), 200_000, True, 4096),
     "claude-haiku-5-5": Family(
         Rates(0.10, 0.50, 0.01, 0.125),
         1_000_000,
@@ -93,15 +95,13 @@ FAMILIES: dict[str, Family] = {
 
 # anthropic/<id> as the user types it: the family and the id the Anthropic API takes.
 ANTHROPIC_IDS: dict[str, tuple[str, str]] = {
-    "anthropic/claude-haiku-4-5": ("claude-haiku-4-5", "claude-haiku-4-5-20251001"),
-    "anthropic/claude-haiku-4-5-20251001": ("claude-haiku-4-5", "claude-haiku-4-5-20251001"),
     "anthropic/claude-haiku-5-5": ("claude-haiku-5-5", "claude-haiku-5-5"),
     "anthropic/claude-sonnet-5-5": ("claude-sonnet-5-5", "claude-sonnet-5-5"),
 }
 
-# bedrock/<id> as the user types it: the family and the model id Claude in Amazon Bedrock takes.
+# bedrock/<id> as the user types it: the family and the Bedrock model id, to which the inference
+# profile's prefix is put in front.
 BEDROCK_IDS: dict[str, tuple[str, str]] = {
-    "bedrock/claude-haiku-4-5": ("claude-haiku-4-5", "anthropic.claude-haiku-4-5"),
     "bedrock/claude-haiku-5-5": ("claude-haiku-5-5", "anthropic.claude-haiku-5-5"),
     "bedrock/claude-sonnet-5-5": ("claude-sonnet-5-5", "anthropic.claude-sonnet-5-5"),
 }
@@ -112,8 +112,6 @@ DIRECT_CHOICES = (
     "bedrock/claude-sonnet-5-5",
     "anthropic/claude-haiku-5-5",
     "anthropic/claude-sonnet-5-5",
-    "bedrock/claude-haiku-4-5",
-    "anthropic/claude-haiku-4-5",
 )
 
 
@@ -163,9 +161,22 @@ def anthropic_model_id(model: str) -> str:
     return ANTHROPIC_IDS[model][1]
 
 
-def bedrock_model_id(model: str) -> str:
-    """The id Claude in Amazon Bedrock takes for a bedrock/ id. Raises KeyError for an unknown one."""
-    return BEDROCK_IDS[model][1]
+def check_profile(profile: str) -> str:
+    """The profile, or ValueError where it is not one of BEDROCK_PROFILES."""
+    if profile not in BEDROCK_PROFILES:
+        raise ValueError(f"a Bedrock inference profile is one of {', '.join(BEDROCK_PROFILES)}, not {profile!r}")
+    return profile
+
+
+def bedrock_model_id(model: str, profile: str = DEFAULT_PROFILE) -> str:
+    """The inference profile id bedrock-runtime takes for a bedrock/ id. Raises KeyError for an
+    unknown id and ValueError for an unknown profile."""
+    return f"{check_profile(profile)}.{BEDROCK_IDS[model][1]}"
+
+
+def route_factor(model: str, profile: str = DEFAULT_PROFILE) -> float:
+    """What a model's rates are multiplied by: the profile's premium on Bedrock, one elsewhere."""
+    return BEDROCK_PROFILES[check_profile(profile)] if provider_of(model) == BEDROCK else 1.0
 
 
 def rates_for(model: str, prompt: int) -> Rates:
@@ -183,14 +194,13 @@ def cost(
     cache_read: int = 0,
     cache_write: int = 0,
     batch: bool = False,
-    region: str = DEFAULT_REGION,
+    profile: str = DEFAULT_PROFILE,
 ) -> float:
     """The dollars one direct call cost, from the tokens its usage reports.
 
     fresh is the input tokens that were neither read from the cache nor written to it. The
     prompt's length, all three counted, picks the rates. The batch discount takes half off every
-    rate and a Bedrock call carries the regional premium. region is kept for callers that name
-    it; the premium does not depend on it.
+    rate and a Bedrock call carries its inference profile's premium.
     """
     rates = rates_for(model, fresh + cache_read + cache_write)
     dollars = (
@@ -201,9 +211,7 @@ def cost(
     ) / 1_000_000
     if batch:
         dollars *= 1 - BATCH_DISCOUNT
-    if provider_of(model) == BEDROCK:
-        dollars *= BEDROCK_PREMIUM
-    return dollars
+    return dollars * route_factor(model, profile)
 
 
 def estimate(
@@ -211,7 +219,7 @@ def estimate(
     tokens_in: int,
     tokens_out: int,
     batch: bool = False,
-    region: str = DEFAULT_REGION,
+    profile: str = DEFAULT_PROFILE,
 ) -> float:
     """The dollars an estimate of tokens costs on a direct model, every input token at the
     plain input rate: the cache is a saving the estimate does not count on.
@@ -223,6 +231,4 @@ def estimate(
     dollars = (tokens_in * rates.input + tokens_out * rates.output) / 1_000_000
     if batch:
         dollars *= 1 - BATCH_DISCOUNT
-    if provider_of(model) == BEDROCK:
-        dollars *= BEDROCK_PREMIUM
-    return dollars
+    return dollars * route_factor(model, profile)
