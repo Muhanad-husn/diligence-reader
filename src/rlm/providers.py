@@ -217,10 +217,14 @@ def cache_first_user(model: str, system: str, turns: list[dict]) -> list[dict]:
     return [*turns[:first], {**turns[first], "content": [block]}, *turns[first + 1 :]]
 
 
-def request(model: str, model_id: str, messages: list[dict], max_tokens: int, reask: bool = False) -> dict:
+def request(
+    model: str, model_id: str, messages: list[dict], max_tokens: int, reask: bool = False,
+    effort: str | None = None,
+) -> dict:
     """The Messages API body of one request: the model id, the cap, the cached system block,
     the other messages (the first user message cached where reask says the call may be asked
-    again), and the temperature or the effort its family takes."""
+    again), and the temperature or the effort its family takes. effort, when given, is asked
+    for in place of the family's effort."""
     system, turns = split_messages(messages)
     if reask:
         turns = cache_first_user(model, system, turns)
@@ -234,8 +238,8 @@ def request(model: str, model_id: str, messages: list[dict], max_tokens: int, re
     family = models.family_of(model)
     if family.sampling:
         params["temperature"] = 0
-    if family.effort is not None:
-        params["output_config"] = {"effort": family.effort}
+    if effort is not None or family.effort is not None:
+        params["output_config"] = {"effort": effort or family.effort}
     return params
 
 
@@ -270,9 +274,11 @@ class MessagesProvider:
                 self._client = self.build()
             return self._client
 
-    def request(self, model: str, messages: list[dict], max_tokens: int, reask: bool = False) -> dict:
+    def request(
+        self, model: str, messages: list[dict], max_tokens: int, reask: bool = False, effort: str | None = None
+    ) -> dict:
         """The body of one request under this provider's model id."""
-        return request(model, self.model_id(model), messages, max_tokens, reask)
+        return request(model, self.model_id(model), messages, max_tokens, reask, effort)
 
     def submit(self, params: dict, batch: bool):
         """The reply message of one live request."""
@@ -280,10 +286,12 @@ class MessagesProvider:
             return stream.get_final_message()
 
     def draw(
-        self, model: str, messages: list[dict], max_tokens: int, batch: bool = False, reask: bool = False
+        self, model: str, messages: list[dict], max_tokens: int, batch: bool = False, reask: bool = False,
+        effort: str | None = None,
     ) -> Draw:
-        """One request, live or in a batch, and its answer."""
-        params = self.request(model, messages, max_tokens, reask)
+        """One request, live or in a batch, and its answer. effort, when given, overrides the
+        family's effort."""
+        params = self.request(model, messages, max_tokens, reask, effort)
         started = time.monotonic()
         try:
             reply = self.submit(params, batch)
@@ -419,10 +427,12 @@ class BedrockProvider(MessagesProvider):
     def model_id(self, model: str) -> str:
         return models.bedrock_model_id(model, self.profile)
 
-    def request(self, model: str, messages: list[dict], max_tokens: int, reask: bool = False) -> dict:
+    def request(
+        self, model: str, messages: list[dict], max_tokens: int, reask: bool = False, effort: str | None = None
+    ) -> dict:
         """The InvokeModel call: the Messages API body without its model, with anthropic_version,
         and the profile id it goes to under MODEL_ID."""
-        body = request(model, self.model_id(model), messages, max_tokens, reask)
+        body = request(model, self.model_id(model), messages, max_tokens, reask, effort)
         model_id = body.pop("model")
         return {MODEL_ID: model_id, "anthropic_version": self.ANTHROPIC_VERSION, **body}
 

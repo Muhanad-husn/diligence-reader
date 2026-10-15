@@ -480,8 +480,11 @@ class ClaudeCode:
             parts.append(f"{who}\n\n{message['content']}")
         return "\n\n".join(parts)
 
-    def complete(self, model: str, messages: list[dict], max_tokens: int, json: bool = True) -> Completion:
-        """One call, its reply text and its usage. Raises WrongModel when the reply names
+    def complete(
+        self, model: str, messages: list[dict], max_tokens: int, json: bool = True, effort: str | None = None
+    ) -> Completion:
+        """One call, its reply text and its usage. effort, when given, is asked for in place of
+        the model's CLAUDE_EFFORT. Raises WrongModel when the reply names
         another model, ClaudeCodeError when the command fails, NoReply when it returns no text
         or a reply continued past its cap, of which only the last part comes back. The NoReply
         of a reply past its cap says it was cut off, as a length finish reason does on
@@ -491,7 +494,7 @@ class ClaudeCode:
             "claude", "-p",
             "--output-format", "json",
             "--model", CLAUDE_CODE_MODELS[model],
-            "--effort", CLAUDE_EFFORT[model],
+            "--effort", effort or CLAUDE_EFFORT[model],
             "--tools", "",
             "--strict-mcp-config",
             "--disable-slash-commands",
@@ -680,8 +683,13 @@ class Gateway:
         json: bool = True,
         batch: bool = False,
         reask: bool = False,
+        effort: str | None = None,
     ) -> Completion:
         """Sends one chat completion and returns its text with the reported usage.
+
+        effort, when given, is the effort this call thinks at in place of its model's default:
+        Claude Code's --effort, a direct route's output_config effort, OpenRouter's reasoning
+        effort. None keeps the model's default.
 
         The body asks for a JSON object unless json is false, which is how a call that wants
         prose back is made. An answer carrying no content, and an answer cut off by the
@@ -702,11 +710,13 @@ class Gateway:
         if model.startswith(CLAUDE_CODE_PREFIX):
             if model not in CLAUDE_CODE_MODELS:
                 raise KeyError(model)
-            return self.claude_code.complete(model, messages, max_tokens, json=json)
+            if effort is None:
+                return self.claude_code.complete(model, messages, max_tokens, json=json)
+            return self.claude_code.complete(model, messages, max_tokens, json=json, effort=effort)
         if provider in (models.ANTHROPIC, models.BEDROCK):
             if provider == models.BEDROCK and model not in models.BEDROCK_IDS:
                 raise KeyError(model)
-            return self._complete_direct(model, messages, max_tokens, batch, reask)
+            return self._complete_direct(model, messages, max_tokens, batch, reask, effort)
         if not self.api_key:
             raise ProviderError(401, "OPENROUTER_API_KEY is not set")
         body = {
@@ -715,7 +725,7 @@ class Gateway:
             "temperature": 0,
             "seed": 0,
             "max_tokens": max_tokens,
-            "reasoning": REASONING.get(model, {"enabled": False}),
+            "reasoning": {"effort": effort} if effort else REASONING.get(model, {"enabled": False}),
             "provider": {"ignore": list(IGNORED_PROVIDERS)},
             "usage": {"include": True},
         }
@@ -763,7 +773,8 @@ class Gateway:
         )
 
     def _complete_direct(
-        self, model: str, messages: list[dict], max_tokens: int, batch: bool, reask: bool = False
+        self, model: str, messages: list[dict], max_tokens: int, batch: bool, reask: bool = False,
+        effort: str | None = None,
     ) -> Completion:
         """Draws from the Anthropic API or Bedrock, twice at most, as OpenRouter's draws are:
         a draw with no text or cut off by the cap is drawn again, and two of them raise NoReply.
@@ -773,7 +784,7 @@ class Gateway:
         refused: list[str] = []
         all_cut_off = True
         for _ in range(MAX_DRAWS):
-            draw = provider.draw(model, messages, max_tokens, batch=batch, reask=reask)
+            draw = provider.draw(model, messages, max_tokens, batch=batch, reask=reask, effort=effort)
             draws.append(draw)
             if draw.text and draw.stop != CUT_OFF:
                 break
