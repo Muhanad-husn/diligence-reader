@@ -507,7 +507,10 @@ def room_answer(params, index):
     """A note for a note request, FAKE_REPORT for anything else, as the Messages API returns them."""
     system = "".join(block["text"] for block in params.get("system", []))
     if system.startswith(notes.SYSTEM_PROMPT[:60]):
-        document = params["messages"][0]["content"][len(notes.USER_PREFIX):]
+        content = params["messages"][0]["content"]
+        if isinstance(content, list):
+            content = "".join(block["text"] for block in content)
+        document = content[len(notes.USER_PREFIX):]
         first = next(line for line in document.splitlines() if line.strip())
         note = {"what": "a document of the room", "flags": [{"flag": "a line", "quote": first, "consequence": "none", "about": []}],
                 "figures": [], "cross_references": [], "concealed": []}

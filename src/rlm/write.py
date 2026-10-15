@@ -106,7 +106,7 @@ from itertools import zip_longest
 from pathlib import Path
 
 from rlm.amounts import normalise_amount
-from rlm.gateway import CLAUDE_CODE_CONCURRENCY, CLAUDE_CODE_MODELS, PHASE_CAPS, Completion, Gateway, Ledger, NoReply, api_price, estimate_tokens, price, priced
+from rlm.gateway import CLAUDE_CODE_CONCURRENCY, CLAUDE_CODE_MODELS, PHASE_CAPS, Completion, Gateway, Ledger, NoReply, api_price, estimate_tokens, price, priced, reask_option
 from rlm.notes import reask_messages
 
 PHASE = 5
@@ -1609,11 +1609,15 @@ def reply_cap(model: str) -> int:
     return FULL_OUTPUT_TOKENS if writes_in_full(model) else MAX_OUTPUT_TOKENS
 
 
-def paid_call(batch, gateway: Gateway, model: str, messages: list[dict], json: bool = False) -> Completion:
+def paid_call(
+    batch, gateway: Gateway, model: str, messages: list[dict], json: bool = False, reask: bool = False
+) -> Completion:
     """One writer call recorded on the batch, prose unless json is asked for; draws that came
-    back with no reply were paid for and are recorded too before the error goes on."""
+    back with no reply were paid for and are recorded too before the error goes on. reask says
+    the same messages may be sent again, so a direct model caches them."""
+    options = reask_option(model) if reask else {}
     try:
-        return batch.record(gateway.complete(model, messages, max_tokens=reply_cap(model), json=json))
+        return batch.record(gateway.complete(model, messages, max_tokens=reply_cap(model), json=json, **options))
     except NoReply as exc:
         batch.record(Completion("", exc.tokens_in, exc.tokens_out, exc.seconds, model, cost=exc.cost))
         raise
@@ -1896,7 +1900,7 @@ def main(
                             replies.append(leave_out(replies[1], left_out))
                             rounds.append(check(build(replies[2])))
                 else:
-                    completions.append(paid_call(batch, gateway, args.model, messages))
+                    completions.append(paid_call(batch, gateway, args.model, messages, reask=True))
                     replies.append(completions[0].text)
                     rounds.append(check(build(replies[0])))
                     if rounds[0]:
@@ -1906,7 +1910,9 @@ def main(
                         # one row.
                         asking = REASK_FAILURES.format(items=failure_items(rounds[0]))
                         completions.append(
-                            paid_call(batch, gateway, args.model, reask_messages(messages, replies[0], asking))
+                            paid_call(
+                                batch, gateway, args.model, reask_messages(messages, replies[0], asking), reask=True
+                            )
                         )
                         replies.append(completions[1].text)
             seconds = time.monotonic() - started

@@ -16,6 +16,12 @@ at the cache read rate. A provider caches a prefix only once it holds the model'
 tokens on the 5.5 models; a shorter block is sent the same and is not cached, and costs nothing
 extra.
 
+A caller that may ask the same conversation again (the writer's re-ask after verify, a note's
+re-ask) says so with reask. The first user message is then sent as a text block that carries a
+cache breakpoint too, so the prefix of system and document is written by the first ask and read
+by the second. A call sent once is not marked, since a cache write costs 1.25 times the input
+rate, and a prompt under the model's minimum is not marked either.
+
 A reply is the text blocks of the answer. Thinking blocks are not the reply, though their tokens
 are billed as output and counted so. A 5.5 model refuses a temperature, so it is sent none, and
 is asked for the effort its Claude Code twin runs at: Sonnet 5.5 medium, Haiku 5.5 low. Haiku
@@ -198,10 +204,26 @@ class BatchQueue:
 
 
 
-def request(model: str, model_id: str, messages: list[dict], max_tokens: int) -> dict:
+def cache_first_user(model: str, system: str, turns: list[dict]) -> list[dict]:
+    """The turns with the content of the first user message as one cached text block, when it
+    is a string and the system text and that message reach the model's cache minimum
+    (estimated at four characters a token). Otherwise the turns as they are."""
+    first = next((i for i, turn in enumerate(turns) if turn["role"] == "user"), None)
+    if first is None or not isinstance(turns[first]["content"], str):
+        return turns
+    if (len(system) + len(turns[first]["content"])) / 4 < models.family_of(model).cache_minimum:
+        return turns
+    block = {"type": "text", "text": turns[first]["content"], "cache_control": {"type": "ephemeral"}}
+    return [*turns[:first], {**turns[first], "content": [block]}, *turns[first + 1 :]]
+
+
+def request(model: str, model_id: str, messages: list[dict], max_tokens: int, reask: bool = False) -> dict:
     """The Messages API body of one request: the model id, the cap, the cached system block,
-    the other messages, and the temperature or the effort its family takes."""
+    the other messages (the first user message cached where reask says the call may be asked
+    again), and the temperature or the effort its family takes."""
     system, turns = split_messages(messages)
+    if reask:
+        turns = cache_first_user(model, system, turns)
     params = {
         "model": model_id,
         "max_tokens": max_tokens,
@@ -248,18 +270,20 @@ class MessagesProvider:
                 self._client = self.build()
             return self._client
 
-    def request(self, model: str, messages: list[dict], max_tokens: int) -> dict:
+    def request(self, model: str, messages: list[dict], max_tokens: int, reask: bool = False) -> dict:
         """The body of one request under this provider's model id."""
-        return request(model, self.model_id(model), messages, max_tokens)
+        return request(model, self.model_id(model), messages, max_tokens, reask)
 
     def submit(self, params: dict, batch: bool):
         """The reply message of one live request."""
         with self.client().messages.stream(**params) as stream:
             return stream.get_final_message()
 
-    def draw(self, model: str, messages: list[dict], max_tokens: int, batch: bool = False) -> Draw:
+    def draw(
+        self, model: str, messages: list[dict], max_tokens: int, batch: bool = False, reask: bool = False
+    ) -> Draw:
         """One request, live or in a batch, and its answer."""
-        params = self.request(model, messages, max_tokens)
+        params = self.request(model, messages, max_tokens, reask)
         started = time.monotonic()
         try:
             reply = self.submit(params, batch)
@@ -395,10 +419,10 @@ class BedrockProvider(MessagesProvider):
     def model_id(self, model: str) -> str:
         return models.bedrock_model_id(model, self.profile)
 
-    def request(self, model: str, messages: list[dict], max_tokens: int) -> dict:
+    def request(self, model: str, messages: list[dict], max_tokens: int, reask: bool = False) -> dict:
         """The InvokeModel call: the Messages API body without its model, with anthropic_version,
         and the profile id it goes to under MODEL_ID."""
-        body = request(model, self.model_id(model), messages, max_tokens)
+        body = request(model, self.model_id(model), messages, max_tokens, reask)
         model_id = body.pop("model")
         return {MODEL_ID: model_id, "anthropic_version": self.ANTHROPIC_VERSION, **body}
 

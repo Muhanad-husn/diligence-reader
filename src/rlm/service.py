@@ -300,9 +300,15 @@ class ServiceGateway:
         return getattr(self.inner, name)
 
     def complete(
-        self, model: str, messages: list[dict], max_tokens: int, json: bool = True, batch: bool = False
+        self,
+        model: str,
+        messages: list[dict],
+        max_tokens: int,
+        json: bool = True,
+        batch: bool = False,
+        reask: bool = False,
     ) -> Completion:
-        """One call, through the steps of this module. Raises RouteRefused for a model the
+        """One call, through the steps of this module; reask is passed on to the route's provider. Raises RouteRefused for a model the
         service does not serve, InputTooLarge, CapExceeded, CallInFlight, NoReply, or the
         ProviderError of the last route tried."""
         if not models.is_direct(model) or not models.known_direct(model):
@@ -332,7 +338,7 @@ class ServiceGateway:
             hold_id = self.book.hold(self.client, self.run, key, route, sent, worst, self.config.caps)
             hold = {"hold": hold_id, "client": self.client, "run": self.run, "call": key, "route": route, "model": sent}
             try:
-                completion = self.inner.complete(sent, messages, max_tokens, json=json, batch=on_batch)
+                completion = self.inner.complete(sent, messages, max_tokens, json=json, batch=on_batch, reask=reask)
             except ProviderError as exc:
                 self.book.release(hold, str(exc))
                 failure = exc

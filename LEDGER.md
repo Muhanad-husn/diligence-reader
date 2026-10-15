@@ -31,8 +31,8 @@ the limit as the credits left on OpenRouter, with no top-up: $5.49 when this was
 mri's notes cost $1.99 at OpenRouter's own prices. The reserve stands at $2.50 of $15. Added by
 hand.
 
-| date | sample | phase | model | tokens in | tokens out | dollars | balance |
-|---|---|---|---|---|---|---|---|
+| date | sample | phase | model | tokens in | tokens out | dollars | balance | cache read | cache write |
+|---|---|---|---|---|---|---|---|---|---|
 | 2026-09-05 | | | | 0 | 0 | 0.0000 | 50.0000 |
 | 2026-09-06 | atlas | 2 | deepseek/deepseek-v4-flash-0731 | 1631 | 5242 | 0.0010 | 49.9990 |
 | 2026-09-06 | atlas | 2 | deepseek/deepseek-v4-flash-0731 (crashed pass, added by hand from the 35 notes written) | 78164 | 217128 | 0.0442 | 49.9548 |

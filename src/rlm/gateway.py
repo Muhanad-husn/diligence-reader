@@ -221,7 +221,7 @@ TRANSPORT_RETRY_WAIT = 3.0
 STOPPING_STATUSES = frozenset({401, 402, 403, 429})
 
 _LEDGER_ROW = re.compile(
-    r"^\|\s*(.*?)\s*\|\s*(.*?)\s*\|\s*(.*?)\s*\|\s*(.*?)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*([\d.]+)\s*\|\s*([\d.]+)\s*\|$"
+    r"^\|\s*(.*?)\s*\|\s*(.*?)\s*\|\s*(.*?)\s*\|\s*(.*?)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*([\d.]+)\s*\|\s*([\d.]+)\s*\|(?:\s*(\d+)\s*\|\s*(\d+)\s*\|)?$"
 )
 
 
@@ -540,6 +540,12 @@ class ClaudeCode:
         return Completion(text=text, tokens_in=tokens_in, tokens_out=tokens_out, seconds=seconds, model=model)
 
 
+def reask_option(model: str) -> dict:
+    """The keyword a caller passes to Gateway.complete to say its conversation may be asked
+    again: {"reask": True} for an anthropic/ or bedrock/ id, which cache it, else nothing."""
+    return {"reask": True} if models.provider_of(model) in (models.ANTHROPIC, models.BEDROCK) else {}
+
+
 def known_prices(model: str) -> list[tuple[float, float]]:
     """Every rate the repository has priced a model at, the current one first.
 
@@ -661,7 +667,13 @@ class Gateway:
         return response.json(), time.monotonic() - started
 
     def complete(
-        self, model: str, messages: list[dict], max_tokens: int, json: bool = True, batch: bool = False
+        self,
+        model: str,
+        messages: list[dict],
+        max_tokens: int,
+        json: bool = True,
+        batch: bool = False,
+        reask: bool = False,
     ) -> Completion:
         """Sends one chat completion and returns its text with the reported usage.
 
@@ -675,6 +687,8 @@ class Gateway:
         bedrock/ id goes to its direct provider, which raises ProviderError on a status; a
         bedrock/ id no table holds raises KeyError before anything is sent. batch sends an
         anthropic/ call through the Message Batches API and raises ValueError for any other model.
+        reask says the same conversation may be asked again: a direct provider then caches the
+        first user message, so the second ask reads it. Other routes ignore it.
         """
         provider = models.provider_of(model)
         if batch and provider != models.ANTHROPIC:
@@ -686,7 +700,7 @@ class Gateway:
         if provider in (models.ANTHROPIC, models.BEDROCK):
             if provider == models.BEDROCK and model not in models.BEDROCK_IDS:
                 raise KeyError(model)
-            return self._complete_direct(model, messages, max_tokens, batch)
+            return self._complete_direct(model, messages, max_tokens, batch, reask)
         if not self.api_key:
             raise ProviderError(401, "OPENROUTER_API_KEY is not set")
         body = {
@@ -742,7 +756,9 @@ class Gateway:
             cost=reported_cost(costs),
         )
 
-    def _complete_direct(self, model: str, messages: list[dict], max_tokens: int, batch: bool) -> Completion:
+    def _complete_direct(
+        self, model: str, messages: list[dict], max_tokens: int, batch: bool, reask: bool = False
+    ) -> Completion:
         """Draws from the Anthropic API or Bedrock, twice at most, as OpenRouter's draws are:
         a draw with no text or cut off by the cap is drawn again, and two of them raise NoReply.
         Every draw's tokens and dollars go onto what is returned or raised."""
@@ -751,7 +767,7 @@ class Gateway:
         refused: list[str] = []
         all_cut_off = True
         for _ in range(MAX_DRAWS):
-            draw = provider.draw(model, messages, max_tokens, batch=batch)
+            draw = provider.draw(model, messages, max_tokens, batch=batch, reask=reask)
             draws.append(draw)
             if draw.text and draw.stop != CUT_OFF:
                 break
@@ -794,6 +810,8 @@ class Batch:
         self.estimated_out = tokens_out
         self.tokens_in = 0
         self.tokens_out = 0
+        self.cache_read = 0
+        self.cache_write = 0
         self.dollars = 0.0
         self._lock = threading.Lock()
         self._held: tuple[int, float] | None = None
@@ -803,6 +821,8 @@ class Batch:
         with self._lock:
             self.tokens_in += completion.tokens_in
             self.tokens_out += completion.tokens_out
+            self.cache_read += completion.cache_read
+            self.cache_write += completion.cache_write
             self.dollars += call_dollars(completion)
         return completion
 
@@ -845,7 +865,14 @@ class Batch:
                 self._held = None
             if exc_type is None or paid_for_nothing:
                 self._ledger.append(
-                    self.sample, self.phase, self.model, self.tokens_in, self.tokens_out, dollars=self.dollars
+                    self.sample,
+                    self.phase,
+                    self.model,
+                    self.tokens_in,
+                    self.tokens_out,
+                    dollars=self.dollars,
+                    cache_read=self.cache_read,
+                    cache_write=self.cache_write,
                 )
         return False
 
@@ -877,7 +904,9 @@ class Ledger:
             match = _LEDGER_ROW.match(line)
             if not match or match.group(1) == "date" or match.group(1).startswith("-"):
                 continue
-            date, sample, phase, model, tokens_in, tokens_out, dollars, balance = match.groups()
+            date, sample, phase, model, tokens_in, tokens_out, dollars, balance, cache_read, cache_write = (
+                match.groups()
+            )
             found.append(
                 {
                     "date": date,
@@ -888,6 +917,8 @@ class Ledger:
                     "tokens_out": int(tokens_out),
                     "dollars": float(dollars),
                     "balance": float(balance),
+                    "cache_read": int(cache_read or 0),
+                    "cache_write": int(cache_write or 0),
                 }
             )
         return found
@@ -906,16 +937,34 @@ class Ledger:
         return Batch(self, sample, phase, model, tokens_in, tokens_out)
 
     def append(
-        self, sample: str, phase: int, model: str, tokens_in: int, tokens_out: int, dollars: float | None = None
+        self,
+        sample: str,
+        phase: int,
+        model: str,
+        tokens_in: int,
+        tokens_out: int,
+        dollars: float | None = None,
+        cache_read: int = 0,
+        cache_write: int = 0,
     ) -> None:
         """Appends one row with the reported tokens, the dollars and the new balance. Without
-        dollars the row is priced at the PRICES rate. One row is written at a time across the
-        process."""
+        dollars the row is priced at the PRICES rate. A row of calls that read or wrote the cache
+        adds two columns after the balance, the cache read and cache write tokens, both already
+        counted in tokens in; a row without cache has neither. One row is written at a time
+        across the process."""
         with LEDGER_LOCK:
-            self._append(sample, phase, model, tokens_in, tokens_out, dollars)
+            self._append(sample, phase, model, tokens_in, tokens_out, dollars, cache_read, cache_write)
 
     def _append(
-        self, sample: str, phase: int, model: str, tokens_in: int, tokens_out: int, dollars: float | None
+        self,
+        sample: str,
+        phase: int,
+        model: str,
+        tokens_in: int,
+        tokens_out: int,
+        dollars: float | None,
+        cache_read: int = 0,
+        cache_write: int = 0,
     ) -> None:
         if dollars is None:
             dollars = price(model, tokens_in, tokens_out)
@@ -924,7 +973,9 @@ class Ledger:
         date = datetime.date.today().isoformat()
         row = (
             f"| {date} | {sample} | {phase} | {model} | {tokens_in} | {tokens_out} | "
-            f"{dollars:.4f} | {balance:.4f} |\n"
+            f"{dollars:.4f} | {balance:.4f} |"
+            + (f" {cache_read} | {cache_write} |" if cache_read or cache_write else "")
+            + "\n"
         )
         text = self.path.read_text(encoding="utf-8")
         if text and not text.endswith("\n"):

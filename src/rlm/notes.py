@@ -114,6 +114,7 @@ from rlm.gateway import (
     call_dollars,
     estimate_tokens,
     price,
+    reask_option,
     stops_every_call,
 )
 from rlm.models import is_direct
@@ -1075,10 +1076,11 @@ def note_and_write(
 
     def call(messages: list[dict]) -> Completion:
         try:
+            options = reask_option(model)
             if batch_calls:
-                completion = gateway.complete(model, messages, max_tokens=max_output_tokens, batch=True)
+                completion = gateway.complete(model, messages, max_tokens=max_output_tokens, batch=True, **options)
             else:
-                completion = gateway.complete(model, messages, max_tokens=max_output_tokens)
+                completion = gateway.complete(model, messages, max_tokens=max_output_tokens, **options)
         except NoReply as exc:
             # The draws that ran out were paid though they gave no text, so they are booked
             # before the error goes on to the caller that halves the piece.
