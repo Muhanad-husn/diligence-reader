@@ -1,6 +1,6 @@
 # Acquisition checklist
 
-The fixed checklist every room is ranked against. Each item is one yes or no question about a single contract; yes means the contract bears on the item. It is the contract-answerable part of two published buy-side legal due diligence checklists: Harvey, M&A due diligence checklist, https://www.harvey.ai/blog/m-and-a-due-diligence-checklist, and Vaquill, M&A due diligence legal workstream checklist, https://www.vaquill.ai/blog/ma-due-diligence-legal-workstream-checklist. Items that need financial statements, tax returns or site visits are left out. Written 2026-10-05, before any test, and the same for every room.
+The fixed checklist every room is ranked against. Each item is one yes or no question about a single contract; yes means the contract bears on the item. It is the contract-answerable part of two published buy-side legal due diligence checklists: Harvey, M&A due diligence checklist, https://www.harvey.ai/blog/m-and-a-due-diligence-checklist, and Vaquill, M&A due diligence legal workstream checklist, https://www.vaquill.ai/blog/ma-due-diligence-legal-workstream-checklist. Items that need financial statements, tax returns or site visits are left out. Written 2026-10-05, before any test, and the same for every room. The last three items of Acquisitions and dispositions were added 2026-10-16 from the same two checklists' representations and warranties workstream, which the first cut had left out.
 
 Deal types: share, asset. A share deal covers a merger or a purchase of the company's shares. An asset deal covers a purchase of the business's assets.
 
@@ -20,6 +20,9 @@ Deal types: share, asset. A share deal covers a merger or a purchase of the comp
 - acquisition-agreement [share, asset]: Is this contract an agreement to buy, sell or merge a business, company or line of assets?
 - contingent-payment [share, asset]: Does this contract provide for an earn-out, deferred or contingent purchase price?
 - surviving-indemnity [share, asset]: Does this contract contain indemnification obligations of the company that survive closing or termination?
+- limited-warranties [share, asset]: Does this contract give representations or warranties limited by knowledge, materiality, a disclosure schedule, a cap, a basket or a survival period?
+- interim-covenants [share, asset]: Does this contract restrict how a business is run between signing and closing?
+- tax-allocation [share, asset]: Does this contract rely on a stated tax treatment of a transaction or allocate taxes between the parties?
 
 ## Debt and security
 
