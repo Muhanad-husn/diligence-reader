@@ -463,3 +463,4 @@ Rows below this line book the cost the gateway reported for the call (#160), not
 | 2026-10-15 | room | 9 | anthropic/claude-sonnet-5-5 | 722683 | 38115 | 1.8209 | 15.4639 | 8636 | 21590 |
 | 2026-10-15 | room | 9 | anthropic/claude-sonnet-5-5 | 130149 | 9602 | 0.2694 | 15.1945 | 62097 | 62097 |
 | 2026-10-15 | room-coverage | 8 | anthropic/claude-sonnet-5-5 | 97290 | 64000 | 0.8346 | 14.3599 |
+| 2026-10-15 | room-risknotes | 9 | anthropic/claude-haiku-5-5 | 489733 | 150915 | 0.2077 | 14.1522 |
