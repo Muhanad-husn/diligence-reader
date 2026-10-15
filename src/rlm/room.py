@@ -48,7 +48,7 @@ from pathlib import Path
 
 from rlm import risknotes
 from rlm.amounts import AMOUNT, normalise_amount
-from rlm.coverage import cite_every_sentence, flat
+from rlm.coverage import flat
 from rlm.gateway import PHASE_CAPS, CapExceeded, Completion, Gateway, Ledger, NoReply, api_price, estimate_tokens, price, priced
 from rlm.ingest import read_document
 from rlm.sections import to_record
@@ -371,8 +371,13 @@ def summary_top(pool: list[dict], highs: int, gateway, model: str) -> tuple[list
     return pool[:count], tokens
 
 
+def item_citations(item: dict) -> list[str]:
+    """The item's citations: one for each section its lines run through."""
+    return [f"[{item['doc']} | {anchor}]" for anchor in item["cites"]]
+
+
 def citation(item: dict) -> str:
-    return f"[{item['doc']} | {item['cite']}]"
+    return " ".join(item_citations(item))
 
 
 def clean(text) -> str:
@@ -381,14 +386,16 @@ def clean(text) -> str:
 
 
 def cited(text: str, items: list[dict]) -> str:
-    """The text with its items' citations at the end and the first item's on every sentence."""
-    body = clean(text).rstrip(".!? ") or "No finding was written for this item"
-    seen = []
-    for item in items:
-        if citation(item) not in seen:
-            seen.append(citation(item))
-    paragraph = f"{body} {' '.join(seen)}."
-    return cite_every_sentence(paragraph, {"doc": items[0]["doc"], "anchor": items[0]["cite"]})
+    """The text with its items' citations before every full stop, split into sentences the way
+    the verifier splits them, so every sentence is cited by code."""
+    cites = " ".join(dict.fromkeys(one for item in items for one in item_citations(item)))
+    body = clean(text) or "No finding was written for this item."
+    found = []
+    for sentence in split_sentences(body):
+        words = sentence.rstrip().rstrip(".!?").rstrip()
+        if words:
+            found.append(f"{words} {cites}.")
+    return " ".join(found)
 
 
 def finding_text(item: dict) -> str:
@@ -400,8 +407,8 @@ def finding_text(item: dict) -> str:
 
 def evidence_records(items: list[dict], texts: dict[str, str]) -> list[dict]:
     """The records a sentence citing items is read against: each item's section and quote."""
-    return [{"anchor": item["cite"], "text": texts.get(item["cite"], "") + " " + (item.get("quote") or "")}
-            for item in items]
+    return [{"anchor": anchor, "text": texts.get(anchor, "") + " " + (item.get("quote") or "")}
+            for item in items for anchor in item["cites"]]
 
 
 def passes(heading: str, line: str, items: list[dict], texts: dict[str, str]) -> bool:
@@ -489,19 +496,23 @@ def room_sections(room_dir: Path, docs: list[str]) -> list[dict]:
     return found
 
 
-def section_anchor(item: dict, starts: dict[str, list[tuple[int, str]]]) -> str:
-    """The anchor of the section holding the item's line: the block starting at or before it,
-    the document's first block for a line before any, the item's own anchor for a document
-    with no line sections."""
+def section_anchors(item: dict, starts: dict[str, list[tuple[int, str]]]) -> list[str]:
+    """The anchors of the sections the item's lines run through: the block starting at or
+    before its line, then each block starting after it up to its end line. A line before any
+    block takes the document's first; a document with no line sections, the item's own anchor."""
     blocks = starts.get(item["doc"])
     if not blocks:
-        return item["anchor"]
+        return [item["anchor"]]
     line = item.get("line") or 0
-    found = blocks[0][1]
+    end = max(line, item.get("end_line") or line)
+    found = [blocks[0][1]]
     for start, anchor in blocks:
-        if start > line:
+        if start <= line:
+            found = [anchor]
+        elif start <= end:
+            found.append(anchor)
+        else:
             break
-        found = anchor
     return found
 
 
@@ -566,7 +577,7 @@ def prepare(notes: list[dict], room_dir: Path) -> tuple[list[dict], dict[str, li
     for blocks in starts.values():
         blocks.sort()
     for item in items:
-        item["cite"] = section_anchor(item, starts) if item.get("anchor") else None
+        item["cites"] = section_anchors(item, starts) if item.get("anchor") else []
     return items, split(items), texts
 
 

@@ -334,3 +334,13 @@ def test_the_defaults():
     assert args.model == "anthropic/claude-haiku-5-5"
     assert args.rank_effort == "medium" and args.summary_effort == "high"
     assert args.notes_effort == "medium" and args.phase == 9
+
+
+def test_an_item_whose_lines_run_through_two_sections_cites_both(tmp_path):
+    room_dir = text_room(tmp_path)
+    found = note("a.txt", {"line": 3})
+    found["items"][0]["end_line"] = 5
+    notes_dir = write_notes(tmp_path, [found])
+    report, _, _ = build_from_notes(notes_dir, room_dir, tmp_path / "run")
+    line = section_text(report, HEADINGS[1]).strip()
+    assert citations(line) == [("a.txt", "a.txt#l3"), ("a.txt", "a.txt#l5")]
