@@ -209,8 +209,11 @@ def test_a_66k_estimated_document_the_endpoint_counts_at_106k_is_split_on_the_re
     lines = big_document(30, 40, 205)
     estimated = risknotes.prompt_tokens("a.txt", lines, 1, len(lines))
     assert 65_000 <= estimated <= 67_000
-    # With no counter the measured factor scales the estimate; the same document is not split.
-    assert len(risknotes.plan_parts("a.txt", lines, FakeGateway([]), HAIKU_CODE)) == 1
+    # With no counter the measured factor scales the estimate, and the split follows that scaled
+    # estimate against the price step.
+    scaled = estimated * risknotes.INPUT_FACTOR
+    expected = 1 if scaled < risknotes.PROMPT_LIMIT else 2
+    assert len(risknotes.plan_parts("a.txt", lines, FakeGateway([]), HAIKU_CODE)) == expected
     # The endpoint counts it at 106K, past the 100,000-token step: split, and each part counted.
     gateway = FakeGateway([], counter=real_count(106_342 / 65_966))
     found = risknotes.plan_parts("a.txt", lines, gateway, HAIKU_CODE)
@@ -286,15 +289,19 @@ def test_draws_are_summed_in_the_usage_and_the_summary(tmp_path):
     assert summary["draws"] == 2
 
 
-def test_the_prompt_names_the_incomplete_copy_and_the_debt_and_securities_categories():
-    system = risknotes.SYSTEM.lower()
-    for word in ("unsigned", "blank", "draft", "schedule", "exhibit", "definition", "not in the room",
-                 "lien", "collateral", "sweep", "borrowing limit", "borrowing base", "covenant",
-                 "ratio", "redemption", "call price", "premium", "regulatory approval",
-                 "transfer restriction", "who may hold", "prior agreement"):
-        assert word in system, word
-    assert "incomplete copy" in system and "securities" in system
-    assert "not importance" in system or "not judging importance" in system
+def test_the_prompt_covers_every_checklist_area_and_the_incomplete_copy():
+    """The categories come from the acquisition checklist, not from what one room missed."""
+    from rlm.tree import checklist_text
+
+    system = risknotes.SYSTEM
+    assert checklist_text() in system
+    for line in risknotes.CHECKLIST.read_text(encoding="utf-8").splitlines():
+        if line.startswith("## "):
+            assert line[3:].strip() in system, line
+    lowered = system.lower()
+    for word in ("unsigned", "blank", "draft", "schedule", "exhibit", "definition", "incomplete copy"):
+        assert word in lowered, word
+    assert "not judging importance" in lowered
 
 
 # ---------------------------------------------------------------- the gateway
@@ -458,6 +465,32 @@ def test_compare_counts_old_tree_findings_covered_by_new_items(tmp_path, capsys)
     assert row["doc_tokens"] == 5000
     assert result["totals"]["covered"] == 2 and result["totals"]["old_findings"] == 3
     assert "far away bonus" in printed
+
+
+def test_compare_with_the_room_covers_an_old_finding_whose_quote_runs_onto_the_new_items_line(tmp_path):
+    """An old anchor names the first line of its quote; a new item names the line of the decisive
+    words, which can stand further into the same clause. With the room, the old finding's span
+    is its quote's lines, and a new item inside that span covers it."""
+    room = tmp_path / "room"
+    room.mkdir()
+    lines = [f"filler line {n}" for n in range(1, 41)]
+    lines[9:20] = [f"clause words part {n}" for n in range(11)]
+    (room / "a.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    quote = " ".join(f"clause words part {n}" for n in range(11))
+    old = tmp_path / "old"
+    (old / "notes").mkdir(parents=True)
+    (old / "tree.json").write_text(json.dumps({"groups": [{"findings": [
+        {"doc": "a.txt", "finding": "a long clause", "anchor": "a.txt#l10", "quote": quote}]}]}),
+        encoding="utf-8")
+    new = tmp_path / "new"
+    new.mkdir()
+    note = {"doc": "a.txt", "what": "w", "doc_tokens": 100, "unanchored": 0, "error": None,
+            "items": [dict(item(18, 18), anchor="a.txt#l18", quote="x", unanchored=False)],
+            "usage": {"calls": 1, "tokens_in": 10, "tokens_out": 5, "dollars": 0.0, "seconds": 1}}
+    (new / "a.txt.json").write_text(json.dumps(note), encoding="utf-8")
+
+    assert risknotes.compare(new, old)["totals"]["covered"] == 0
+    assert risknotes.compare(new, old, room=room)["totals"]["covered"] == 1
 
 
 def test_compare_is_a_command(tmp_path, capsys):
