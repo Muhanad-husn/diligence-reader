@@ -56,6 +56,8 @@ from rlm.gateway import (
 )
 from rlm.notes import note_name
 from rlm.sections import line_anchor
+from rlm.pick import CHECKLIST
+from rlm.tree import checklist_text
 
 DEFAULT_MODEL = "anthropic/claude-haiku-5-5"
 DEFAULT_EFFORT = "high"
@@ -92,54 +94,42 @@ QUOTE_DISPLAY = 600
 # How far, in lines, an old finding may stand from a new item's line and still be covered.
 NEAR = 5
 
+# How many lines from an old anchor its quote is looked for in, when the room is given.
+QUOTE_SEARCH = 60
+
 WORKERS = 4
 
-SYSTEM = """You are the buy-side diligence reader of one contract, for an acquisition of the company \
-that is a party to it. Your job is coverage of one concrete category, not judging importance.
+SYSTEM_TEMPLATE = """You are the buy-side diligence reader of one contract, for an acquisition of the company that is a party to it. Your job is coverage, not judging importance: a later step ranks what you list, and nothing you list is dropped.
 
-List every term that gives any party money, a right or a duty when the company is sold or \
-changes control, borrows or secures debt, defaults, ends or assigns a contract, needs a consent, \
-indemnifies, pays or accelerates compensation, or deals with a related party. Include small ones.
+List every term of this contract that falls under any area of the acquisition checklist below, small ones included. The questions under each area say what a buyer looks for there.
 
-Two more categories are listed the same way, as categories and not as importance:
-- Incomplete copy: the room's copy is unsigned, blank or a draft, or it refers to a schedule, \
-exhibit, definition or agreement that is not in the room.
-- Debt and securities terms: liens and collateral (all-asset liens, deposit sweeps), borrowing \
-limits and borrowing bases, covenants and ratios, redemption or call prices and premiums, \
-regulatory approval needed to pay, redeem or transfer, transfer restrictions and who may hold \
-the securities, and obligations carried over from prior agreements.
+Also list where the room's copy is incomplete: the copy is unsigned, blank or a draft, or it relies on a schedule, exhibit, definition or agreement that is not in this document.
 
-For an incomplete copy, check the signature blocks and blanks, and list each schedule, \
-exhibit, definition or agreement the contract relies on that is not in this document.
+THE CHECKLIST
+
+{checklist}
 
 The tier says what the term means for this buyer in this deal:
-- high: the acquisition itself triggers it, or it puts a stated amount at stake for the buyer \
-because of the deal. Repayment, acceleration, termination or a payout on a sale or change of \
-control, and a consent the sale needs, are high.
-- medium: a term specific to this contract that binds the buyer after closing without being \
-triggered by the deal: a guarantee, a covenant with its numbers, a related-party arrangement, \
-an indemnity limit, a redemption premium, an incomplete copy of an agreement that carries money.
-- low: a term that most contracts of this type carry in the same form, such as generic events \
-of default, a lender's remedies after default, notices, amendment and counterpart clauses, \
-unless the deal triggers it.
+- high: the acquisition itself triggers the term, or the term puts a stated amount at stake for the buyer because of the deal.
+- medium: a term specific to this contract that binds the buyer after closing without being triggered by the deal.
+- low: a term that most contracts of this type carry in the same form, unless the deal triggers it.
 
 Each line of the contract starts with its number, as L<n>: . For each term give:
 - line: the number of the line where the term's decisive words stand
-- end_line: the number of the last line of those words, the same line or a later one; cover \
-the sentence that carries the term, not the whole section
+- end_line: the number of the last line of those words, the same line or a later one; cover the sentence that carries the term, not the whole section
 - tier: high, medium or low, as defined above
 - amount: the money figure as the contract writes it, or null
-- kind: one of change of control, debt, securities, default, termination or assignment, \
-consent, indemnity, compensation, related party, incomplete copy
-- finding: one sentence naming the parties, the trigger and the figures as the contract \
-writes them
+- kind: the checklist area the term falls under, or incomplete copy
+- finding: one sentence naming the parties, the trigger and the figures as the contract writes them
 
-Point at the lines; the reader copies the words from there, so write no quotes. Also give \
-what: one sentence saying what the document is.
+Point at the lines; the reader copies the words from there, so write no quotes. Also give what: one sentence saying what the document is.
 
 Answer with one JSON object and nothing else:
-{"what": "...", "items": [{"line": 12, "end_line": 14, "tier": "high", "amount": "$1,000,000", \
-"kind": "change of control", "finding": "..."}]}"""
+{"what": "...", "items": [{"line": 12, "end_line": 14, "tier": "high", "amount": "$1,000,000", "kind": "Debt and security", "finding": "..."}]}"""
+
+# The acquisition checklist is the list of what to cover, so the categories come from one
+# written source and not from what any one room was found to miss.
+SYSTEM = SYSTEM_TEMPLATE.replace("{checklist}", checklist_text())
 
 REASK = """These items name a line outside the contract, which runs from L1 to L{last}:
 {listed}
@@ -518,16 +508,32 @@ def line_of(anchor_text: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def covered(line: int, items: list[dict]) -> bool:
-    """Says whether an old finding at line falls inside a new item's lines or within NEAR of
-    its line."""
+def covered(line: int, items: list[dict], end: int | None = None) -> bool:
+    """Says whether an old finding covering lines line..end (end is line when its quote's lines
+    are not known) meets a new item: the item's lines overlap that span, or its line stands
+    within NEAR of the old line."""
+    last = end if end is not None else line
     for found in items:
         if found.get("unanchored") or found.get("line") is None:
             continue
-        start, end = found["line"], found.get("end_line") or found["line"]
-        if start <= line <= end or abs(line - start) <= NEAR:
+        start, stop = found["line"], found.get("end_line") or found["line"]
+        if start <= last and line <= stop or abs(line - start) <= NEAR:
             return True
     return False
+
+
+def quote_end(lines: list[str], line: int, quote: str) -> int | None:
+    """The last line of an old finding's quote read from line on, whitespace collapsed, or None
+    when the quote does not stand there within QUOTE_SEARCH lines."""
+    wanted = collapse(quote or "")
+    if not wanted or not 1 <= line <= len(lines):
+        return None
+    text = ""
+    for n in range(line, min(len(lines), line + QUOTE_SEARCH - 1) + 1):
+        text = collapse(f"{text} {lines[n - 1]}")
+        if wanted in text:
+            return n
+    return None
 
 
 def old_tree_findings(old_run: Path) -> list[dict]:
@@ -539,11 +545,12 @@ def old_tree_findings(old_run: Path) -> list[dict]:
     return [finding for group in built.get("groups", []) for finding in group.get("findings", [])]
 
 
-def compare(out_dir: Path, old_run: Path) -> dict:
+def compare(out_dir: Path, old_run: Path, room: Path | None = None) -> dict:
     """Reads the new risk notes beside the old run's notes and tree for the same documents,
     prints one block per document and the totals, and returns them. The old note's size is
     its JSON without usage; the new note's is what the model wrote, its items' own fields and
-    what, since the quotes are built by code."""
+    what, since the quotes are built by code. With room, an old finding spans its quote's lines
+    in the document, so a new item pointing further into the same clause covers it."""
     findings = old_tree_findings(old_run)
     rows = []
     for path in sorted(out_dir.glob("*.json")):
@@ -557,8 +564,16 @@ def compare(out_dir: Path, old_run: Path) -> dict:
         written = {"what": note.get("what"),
                    "items": [{field: found.get(field) for field in MODEL_FIELDS} for found in note["items"]]}
         mine = [finding for finding in findings if finding.get("doc") == doc]
-        missed = [finding for finding in mine
-                  if line_of(finding.get("anchor")) is None or not covered(line_of(finding["anchor"]), note["items"])]
+        doc_lines = read_lines(room / doc) if room is not None and (room / doc).exists() else None
+
+        def is_covered(finding: dict) -> bool:
+            line = line_of(finding.get("anchor"))
+            if line is None:
+                return False
+            end = quote_end(doc_lines, line, finding.get("quote", "")) if doc_lines else None
+            return covered(line, note["items"], end)
+
+        missed = [finding for finding in mine if not is_covered(finding)]
         rows.append({
             "doc": doc,
             "doc_tokens": note.get("doc_tokens", 0),
@@ -621,12 +636,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def main(argv: list[str], gateway: Gateway | None = None, ledger=None) -> int:
-    """Runs the step, or `compare <out_dir> <old_run_dir>`, from the command line."""
+    """Runs the step, or `compare <out_dir> <old_run_dir> [<room_dir>]`, from the command line."""
     if argv[:1] == ["compare"]:
-        if len(argv) != 3:
-            print("usage: python -m rlm.risknotes compare <out_dir> <old_run_dir>")
+        if len(argv) not in (3, 4):
+            print("usage: python -m rlm.risknotes compare <out_dir> <old_run_dir> [<room_dir>]")
             return 2
-        compare(Path(argv[1]), Path(argv[2]))
+        compare(Path(argv[1]), Path(argv[2]), Path(argv[3]) if len(argv) == 4 else None)
         return 0
     args = parse_args(argv)
     if args.phase not in PHASE_CAPS:
