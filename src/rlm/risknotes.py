@@ -109,6 +109,8 @@ THE CHECKLIST
 
 {checklist}
 
+The deal is the buyer's acquisition of the company whose data room this is. A transaction the document itself carries out or records, such as a past merger or acquisition, a share or option grant, or a financing, is not the deal: its own closing terms count only where they still bind the company or the buyer's acquisition triggers them.
+
 The tier says what the term means for this buyer in this deal:
 - high: the acquisition itself triggers the term, or the term puts a stated amount at stake for the buyer because of the deal.
 - medium: a term specific to this contract that binds the buyer after closing without being triggered by the deal.

@@ -34,7 +34,7 @@ SHARE_ONLY = {
 def test_the_share_checklist_is_every_item_of_the_file():
     items = pick.load_checklist("share")
     ids = [item.id for item in items]
-    assert len(ids) == 34
+    assert len(ids) == 37
     assert len(set(ids)) == len(ids)
     assert ids[0] == "change-of-control"
     assert ids[-1] == "related-party"
@@ -46,7 +46,7 @@ def test_the_asset_checklist_leaves_out_the_share_only_items():
     share = {item.id for item in pick.load_checklist("share")}
     asset = {item.id for item in pick.load_checklist("asset")}
     assert asset == share - SHARE_ONLY
-    assert len(asset) == 26
+    assert len(asset) == 29
 
 
 def test_an_unknown_deal_is_refused():
