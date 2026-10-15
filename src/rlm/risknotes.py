@@ -60,7 +60,10 @@ from rlm.pick import CHECKLIST
 from rlm.tree import checklist_text
 
 DEFAULT_MODEL = "anthropic/claude-haiku-5-5"
-DEFAULT_EFFORT = "high"
+# At high effort one 62K-token securities purchase agreement of the MRI room thought for about
+# 60,000 tokens and ran out of its 64,000-token reply room with three thousand tokens of answer
+# written (2026-10-16). Medium thinks less, and the answer here is a list read off the page.
+DEFAULT_EFFORT = "medium"
 PHASE = 9
 
 # Haiku 5.5's price step: a prompt past this many tokens is priced at the higher rate.
