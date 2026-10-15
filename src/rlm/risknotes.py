@@ -7,8 +7,11 @@ This step asks a question whose answer is short by nature and lets code do the c
 
 1. One contract, one call. The whole document goes in one call, each line prefixed `L<n>: `
    with the number ingest gives it, so `<doc>#l<n>` is the anchor of line n. Only a document
-   whose prompt would pass PROMPT_LIMIT tokens, Haiku 5.5's price step, is split, at a block
+   whose prompt reaches PROMPT_LIMIT tokens, Haiku 5.5's price step, is split, at a block
    boundary (a blank line, where ingest starts a section), into the fewest parts under it.
+   The prompt is counted, not guessed: Gateway.count_tokens asks the Anthropic count endpoint,
+   which is free, before any paid call, and each part is counted again. A route with no
+   counter (None) falls back to characters over four times INPUT_FACTOR.
 2. The model is the buy-side reader of one contract and lists every term in one category of
    consequence: change of control, debt, default, termination or assignment, consent,
    indemnity, compensation, related party. Each item names its line, its last line, a tier,
@@ -16,8 +19,10 @@ This step asks a question whose answer is short by nature and lets code do the c
 3. Code builds each item's quote from the document's own lines and its anchor from the line.
    An item whose line is outside the document is asked about once more in the same
    conversation; if still outside, it is kept with its finding, marked unanchored and counted.
-4. The reply cap is MAX_TOKENS, far above a short answer. A reply still cut off is an error
-   for that document: nothing is halved and nothing is drawn again here.
+4. The reply cap is MAX_TOKENS and holds thinking plus the answer, which at high effort ran
+   20K to 31K tokens a call. A reply still cut off is an error for that document: nothing is
+   halved, and the call is made with redraw off so the gateway does not draw it a second time
+   behind our back. The draws each document took are recorded in its usage.
 5. Money: the estimate is printed before any call, and without --yes nothing else happens.
    With --yes the calls are one batch of the ledger, booked as one row under --phase, and the
    phase cap refuses before anything is sent.
@@ -29,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 import time
@@ -58,11 +64,27 @@ PHASE = 9
 # Haiku 5.5's price step: a prompt past this many tokens is priced at the higher rate.
 PROMPT_LIMIT = 100_000
 
-# The reply cap: generous, so a short answer never meets it.
-MAX_TOKENS = 32_000
+# The reply cap. It holds thinking plus the answer: on the five-contract test of 2026-10-15
+# (runs/sealed-170/risknotes-test) a call wrote 20K to 31K tokens and one ran out of 32,000.
+MAX_TOKENS = 64_000
 
-# The output tokens one call is estimated at, for the printed estimate and the cap check.
-ESTIMATED_OUT = 3_000
+# What a prompt really counts at, over characters / 4, for a route with no token counter.
+# Measured on the same five contracts (the sealed room's 2002-10-01 k72119exv10w1, 2003-11-13
+# k80662exv10w3, 2004-08-09 k86648exv10w6 and w7, 2004-11-18 k89889exv10w1): the real input
+# tokens over prompt_tokens (system plus numbered document) were 1.37 to 1.48, mean 1.44, so 1.5.
+# Against the document's characters / 4 alone, without the line numbers, they were 1.53 to 1.69.
+INPUT_FACTOR = 1.5
+
+# The output tokens a call writes, over the tokens of its prompt, measured on the same five
+# contracts: 24,726, 20,377, 23,745, 20,277 and 29,790 (the last the second draw of a call whose
+# first draw ran out at 32,000) over 87,163, 106,342, 79,818, 39,120 and 88,645 input tokens,
+# 118,915 over 401,088 in all, 0.30. A small contract with many items sat at 0.52, a large one
+# at 0.19, so this is a mean and not a bound; the cap check uses it as the estimate.
+OUTPUT_FACTOR = 0.30
+
+# Counting a prompt that did not fit is repeated at most this many times, each time with the
+# ratio the last count found.
+MAX_REPLANS = 8
 
 # The length a quote is cut to for display. It never drops an item.
 QUOTE_DISPLAY = 600
@@ -79,13 +101,21 @@ List every term that gives any party money, a right or a duty when the company i
 changes control, borrows or secures debt, defaults, ends or assigns a contract, needs a consent, \
 indemnifies, pays or accelerates compensation, or deals with a related party. Include small ones.
 
+Two more categories are listed the same way, as categories and not as importance:
+- Incomplete copy: the room's copy is unsigned, blank or a draft, or it refers to a schedule, \
+exhibit, definition or agreement that is not in the room.
+- Debt and securities terms: liens and collateral (all-asset liens, deposit sweeps), borrowing \
+limits and borrowing bases, covenants and ratios, redemption or call prices and premiums, \
+regulatory approval needed to pay, redeem or transfer, transfer restrictions and who may hold \
+the securities, and obligations carried over from prior agreements.
+
 Each line of the contract starts with its number, as L<n>: . For each term give:
 - line: the number of the line where the term's decisive words stand
 - end_line: the number of the last line of those words, the same line or a later one
 - tier: high, medium or low, by what the term can cost a buyer
 - amount: the money figure as the contract writes it, or null
-- kind: one of change of control, debt, default, termination or assignment, consent, \
-indemnity, compensation, related party
+- kind: one of change of control, debt, securities, default, termination or assignment, \
+consent, indemnity, compensation, related party, incomplete copy
 - finding: one sentence naming the parties, the trigger and the figures as the contract \
 writes them
 
@@ -145,6 +175,18 @@ def prompt_tokens(doc: str, lines: list[str], first: int, last: int) -> int:
     return estimate_tokens(SYSTEM) + -(-(head + body) // 4)
 
 
+def scaled(doc: str, lines: list[str], first: int, last: int, factor: float) -> int:
+    """The prompt of lines first to last, estimated at factor times its characters over four."""
+    return math.ceil(prompt_tokens(doc, lines, first, last) * factor)
+
+
+def count_prompt(gateway, model: str, doc: str, lines: list[str], first: int, last: int) -> int | None:
+    """The real tokens of the prompt that carries lines first to last: the gateway's free count
+    of the system prompt and the user turn, or None where the route has no counter."""
+    messages = [{"role": "user", "content": user_message(doc, lines, first, last)}]
+    return gateway.count_tokens(model, SYSTEM, messages)
+
+
 def block_starts(lines: list[str]) -> list[int]:
     """The 1-based numbers of the lines that start a block, as ingest sections the text."""
     starts = []
@@ -157,10 +199,13 @@ def block_starts(lines: list[str]) -> list[int]:
     return starts
 
 
-def parts(doc: str, lines: list[str], limit: int = PROMPT_LIMIT) -> list[tuple[int, int]]:
-    """The line ranges the document is sent in: the whole document when its prompt is under
-    limit, else the fewest ranges under it, each cut where a block starts. A single block over
-    the limit is cut between lines."""
+def parts(doc: str, lines: list[str], limit: int = PROMPT_LIMIT, factor: float = 1.0) -> list[tuple[int, int]]:
+    """The line ranges the document is sent in: the whole document when its prompt, estimated
+    at factor times characters over four, is under limit, else the fewest ranges under it, each
+    cut where a block starts. A single block over the limit is cut between lines."""
+    def prompt_tokens(doc, lines, first, last):
+        return scaled(doc, lines, first, last, factor)
+
     last = len(lines)
     if prompt_tokens(doc, lines, 1, last) < limit:
         return [(1, last)]
@@ -186,6 +231,54 @@ def parts(doc: str, lines: list[str], limit: int = PROMPT_LIMIT) -> list[tuple[i
         found.append((first, end))
         first = end + 1
     return found
+
+
+def plan_parts(doc: str, lines: list[str], gateway, model: str,
+               limit: int = PROMPT_LIMIT) -> list[tuple[int, int, int]]:
+    """The calls of one document as (first line, last line, prompt tokens). The whole prompt is
+    counted first; under limit it is one call. Past it, the ranges are cut at the ratio of the
+    count to the estimate and each is counted again, and any range still at limit or over it
+    sends the plan round again at the worst ratio found. A route with no counter is planned on
+    the estimate times INPUT_FACTOR."""
+    last = len(lines)
+    whole = count_prompt(gateway, model, doc, lines, 1, last)
+    if whole is None:
+        return [(first, end, scaled(doc, lines, first, end, INPUT_FACTOR))
+                for first, end in parts(doc, lines, limit, INPUT_FACTOR)]
+    if whole < limit:
+        return [(1, last, whole)]
+    factor = whole / prompt_tokens(doc, lines, 1, last)
+    found: list[tuple[int, int, int]] = []
+    for _ in range(MAX_REPLANS):
+        found = []
+        worst = factor
+        for first, end in parts(doc, lines, limit, factor):
+            tokens = count_prompt(gateway, model, doc, lines, first, end)
+            found.append((first, end, tokens))
+            worst = max(worst, tokens / prompt_tokens(doc, lines, first, end))
+        if all(tokens < limit for _, _, tokens in found):
+            break
+        factor = worst * 1.01
+    return found
+
+
+def plan_room(room: Path, docs: list[str], gateway, model: str) -> dict[str, list[tuple[int, int, int]]]:
+    """The planned calls of every document of docs."""
+    return {doc: plan_parts(doc, read_lines(room / doc), gateway, model) for doc in docs}
+
+
+def totals(plans) -> tuple[int, int, int]:
+    """The tokens in, tokens out and calls of planned calls: the counted or estimated prompts,
+    and OUTPUT_FACTOR of each for the reply."""
+    tokens_in = 0
+    tokens_out = 0
+    calls = 0
+    for ranges in plans:
+        for _, _, tokens in ranges:
+            tokens_in += tokens
+            tokens_out += round(tokens * OUTPUT_FACTOR)
+            calls += 1
+    return tokens_in, tokens_out, calls
 
 
 # ---------------------------------------------------------------- one call
@@ -249,6 +342,7 @@ class Usage:
 
     def __init__(self):
         self.calls = 0
+        self.draws = 0
         self.tokens_in = 0
         self.tokens_out = 0
         self.dollars = 0.0
@@ -258,6 +352,7 @@ class Usage:
         if batch is not None:
             batch.record(completion)
         self.calls += 1
+        self.draws += completion.draws
         self.tokens_in += completion.tokens_in
         self.tokens_out += completion.tokens_out
         self.seconds += completion.seconds
@@ -267,16 +362,17 @@ class Usage:
             pass
 
     def record(self) -> dict:
-        return {"calls": self.calls, "tokens_in": self.tokens_in, "tokens_out": self.tokens_out,
+        return {"calls": self.calls, "draws": self.draws, "tokens_in": self.tokens_in, "tokens_out": self.tokens_out,
                 "dollars": round(self.dollars, 6), "seconds": round(self.seconds, 3)}
 
 
 def ask(gateway, model: str, effort: str, messages: list[dict], usage: Usage, batch) -> dict:
     """One call and its parsed reply. A NoReply is booked and raised again."""
     try:
-        completion = gateway.complete(model, messages, max_tokens=MAX_TOKENS, effort=effort)
+        completion = gateway.complete(model, messages, max_tokens=MAX_TOKENS, effort=effort, redraw=False)
     except NoReply as exc:
-        usage.add(Completion("", exc.tokens_in, exc.tokens_out, exc.seconds, model, cost=exc.cost), batch)
+        usage.add(Completion("", exc.tokens_in, exc.tokens_out, exc.seconds, model, cost=exc.cost,
+                             draws=exc.draws), batch)
         raise
     usage.add(completion, batch)
     messages.append({"role": "assistant", "content": completion.text})
@@ -306,16 +402,19 @@ def ask_part(doc: str, lines: list[str], first: int, last: int, gateway, batch, 
     return reply["what"], items
 
 
-def note_document(doc: str, lines: list[str], gateway, batch, model: str, effort: str) -> dict:
+def note_document(doc: str, lines: list[str], gateway, batch, model: str, effort: str,
+                  ranges: list[tuple[int, int, int]] | None = None) -> dict:
     """The risk note of one document: what it is, its items, the unanchored count, any error,
-    the document's estimated tokens and the usage."""
+    the document's estimated tokens and the usage. ranges is the document's plan_parts, made
+    here when not given."""
     usage = Usage()
     started = time.monotonic()
     whats: list[str] = []
     items: list[dict] = []
     error = None
-    ranges = parts(doc, lines)
-    for first, last in ranges:
+    if ranges is None:
+        ranges = plan_parts(doc, lines, gateway, model)
+    for first, last, _ in ranges:
         try:
             what, raw_items = ask_part(doc, lines, first, last, gateway, batch, model, effort, usage)
         except NoReply as exc:
@@ -344,6 +443,7 @@ def note_document(doc: str, lines: list[str], gateway, batch, model: str, effort
         "error": error,
         "doc_tokens": estimate_tokens("\n".join(lines)),
         "parts": len(ranges),
+        "prompt_tokens": sum(tokens for _, _, tokens in ranges),
         "usage": record,
     }
 
@@ -351,28 +451,22 @@ def note_document(doc: str, lines: list[str], gateway, batch, model: str, effort
 # ---------------------------------------------------------------- the run
 
 
-def estimate(room: Path, docs: list[str]) -> tuple[int, int, int]:
-    """The estimated tokens in, tokens out and calls of a run over docs."""
-    tokens_in = 0
-    calls = 0
-    for doc in docs:
-        lines = read_lines(room / doc)
-        for first, last in parts(doc, lines):
-            tokens_in += prompt_tokens(doc, lines, first, last)
-            calls += 1
-    return tokens_in, calls * ESTIMATED_OUT, calls
+def estimate(room: Path, docs: list[str], gateway, model: str) -> tuple[int, int, int]:
+    """The tokens in, tokens out and calls of a run over docs: counted where the route counts."""
+    return totals(plan_room(room, docs, gateway, model).values())
 
 
 def run(room: Path, out_dir: Path, docs: list[str], gateway, ledger, phase: int, model: str,
         effort: str, workers: int = WORKERS) -> dict:
     """Notes every document of docs in one ledger batch and writes one JSON per document and
     summary.json under out_dir. Raises CapExceeded before anything is sent past the cap."""
-    tokens_in, tokens_out, _ = estimate(room, docs)
+    plans = plan_room(room, docs, gateway, model)
+    tokens_in, tokens_out, _ = totals(plans.values())
     with ledger.batch(f"{room.name}-risknotes", phase, model, tokens_in, tokens_out) as batch:
         out_dir.mkdir(parents=True, exist_ok=True)
 
         def one(doc: str) -> dict:
-            note = note_document(doc, read_lines(room / doc), gateway, batch, model, effort)
+            note = note_document(doc, read_lines(room / doc), gateway, batch, model, effort, plans[doc])
             note.update(model=model, effort=effort)
             (out_dir / note_name(doc)).write_text(
                 json.dumps(note, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -389,6 +483,7 @@ def run(room: Path, out_dir: Path, docs: list[str], gateway, ledger, phase: int,
         "unanchored": sum(note["unanchored"] for note in written),
         "errors": {note["doc"]: note["error"] for note in written if note["error"]},
         "calls": sum(note["usage"]["calls"] for note in written),
+        "draws": sum(note["usage"]["draws"] for note in written),
         "tokens_in": sum(note["usage"]["tokens_in"] for note in written),
         "tokens_out": sum(note["usage"]["tokens_out"] for note in written),
         "dollars": round(sum(note["usage"]["dollars"] for note in written), 6),
@@ -530,7 +625,9 @@ def main(argv: list[str], gateway: Gateway | None = None, ledger=None) -> int:
     if missing:
         print("not in the room: " + ", ".join(missing))
         return 2
-    tokens_in, tokens_out, calls = estimate(room, args.docs)
+    if gateway is None:
+        gateway = Gateway()
+    tokens_in, tokens_out, calls = estimate(room, args.docs, gateway, args.model)
     print(f"estimate: {len(args.docs)} documents, {calls} calls, {tokens_in} tokens in, "
           f"{tokens_out} tokens out, ${price(args.model, tokens_in, tokens_out):.4f} on {args.model} "
           f"at {args.effort} effort, phase {args.phase}")
@@ -539,8 +636,6 @@ def main(argv: list[str], gateway: Gateway | None = None, ledger=None) -> int:
         return 0
     if ledger is None:
         ledger = Ledger(Path(__file__).resolve().parents[2] / "LEDGER.md")
-    if gateway is None:
-        gateway = Gateway()
     try:
         summary = run(room, Path(args.out_dir), args.docs, gateway, ledger, args.phase, args.model,
                       args.effort, args.workers)
