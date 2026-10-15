@@ -1,0 +1,318 @@
+"""The risk notes step: one contract, one call, a short answer that points at lines.
+
+Every test here is free: the gateway is a fake, the ledger a temporary file, and the one real
+document is read from the sealed room and never written.
+"""
+
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+from rlm import risknotes
+from rlm.gateway import ClaudeCode, Completion, Gateway, NoReply, estimate_tokens
+from rlm.ingest import read_text
+from test_claude_code import FakeRunner, cli_reply
+from test_phase2 import FakeTransport
+from test_phase8_command import reply, write_ledger
+
+SEALED_ROOM = Path("D:/RLM/runs/sealed-170/room")
+SMALL = "2005-03-16_000095012405001591_k91388exv10w38.txt"
+HAIKU_CODE = "claude-code/claude-haiku-5-5"
+
+
+class FakeGateway:
+    """Answers each call with the next of answers: a text, or an exception to raise."""
+
+    def __init__(self, answers):
+        self.answers = list(answers)
+        self.calls: list[dict] = []
+
+    def complete(self, model, messages, max_tokens, json=True, effort=None):
+        self.calls.append({"model": model, "messages": [dict(m) for m in messages],
+                           "max_tokens": max_tokens, "effort": effort})
+        answer = self.answers.pop(0) if self.answers else '{"what": "x", "items": []}'
+        if isinstance(answer, BaseException):
+            raise answer
+        return Completion(text=answer, tokens_in=1000, tokens_out=100, seconds=0.5, model=model)
+
+
+def item(line, end_line=None, finding="The lender may accelerate on a change of control.", **extra):
+    found = {"line": line, "end_line": line if end_line is None else end_line, "tier": "high",
+             "amount": "$5,000,000", "kind": "change of control", "finding": finding}
+    found.update(extra)
+    return found
+
+
+def answer(*items, what="A loan agreement."):
+    return json.dumps({"what": what, "items": list(items)})
+
+
+def lines_of(count: int) -> list[str]:
+    return [f"Section {n}. The   borrower shall\tpay ${n},000." for n in range(1, count + 1)]
+
+
+# ---------------------------------------------------------------- line numbers
+
+
+def test_line_prefixes_match_the_anchors_ingest_gives_a_real_room_document():
+    path = SEALED_ROOM / SMALL
+    if not path.exists():
+        pytest.skip("the sealed room is not on this machine")
+    lines = risknotes.read_lines(path)
+    numbered = risknotes.numbered(lines, 1, len(lines)).split("\n")
+    assert len(numbered) == len(lines)
+    by_number = {int(re.match(r"L(\d+): ", row).group(1)): row for row in numbered}
+    sections = read_text(path, SMALL)
+    assert sections
+    for section in sections:
+        number = int(section.anchor.rsplit("#l", 1)[1])
+        assert section.anchor == risknotes.anchor(SMALL, number)
+        assert by_number[number] == f"L{number}: " + section.text.split("\n")[0]
+
+
+# ---------------------------------------------------------------- one call, quotes built by code
+
+
+def test_quote_and_anchor_are_built_from_the_documents_own_lines():
+    lines = lines_of(10)
+    gateway = FakeGateway([answer(item(3, 4))])
+    note = risknotes.note_document("a.txt", lines, gateway, None, HAIKU_CODE, "high")
+
+    assert len(gateway.calls) == 1
+    assert gateway.calls[0]["max_tokens"] == risknotes.MAX_TOKENS >= 32000
+    user = gateway.calls[0]["messages"][-1]["content"]
+    assert "L3: Section 3." in user and "L10: Section 10." in user
+    [found] = note["items"]
+    assert found["anchor"] == "a.txt#l3"
+    assert found["quote"] == "Section 3. The borrower shall pay $3,000. Section 4. The borrower shall pay $4,000."
+    assert found["unanchored"] is False
+    assert note["what"] == "A loan agreement."
+    assert note["usage"]["calls"] == 1
+    assert note["usage"]["tokens_in"] == 1000 and note["usage"]["tokens_out"] == 100
+
+
+def test_the_system_prompt_asks_for_pointers_not_quotes():
+    system = risknotes.SYSTEM
+    for word in ("line", "end_line", "tier", "amount", "kind", "finding", "what", "change"):
+        assert word in system
+
+
+def test_a_bad_line_is_asked_once_more_then_kept_unanchored_and_counted():
+    lines = lines_of(10)
+    gateway = FakeGateway([answer(item(2), item(999, finding="Lost line.")),
+                           json.dumps({"items": [item(999, finding="Lost line.")]})])
+    note = risknotes.note_document("a.txt", lines, gateway, None, HAIKU_CODE, "high")
+
+    assert len(gateway.calls) == 2
+    second = gateway.calls[1]["messages"]
+    assert [m["role"] for m in second][-2:] == ["assistant", "user"]
+    assert "999" in second[-1]["content"]
+    assert len(note["items"]) == 2
+    kept = [i for i in note["items"] if i["unanchored"]]
+    assert len(kept) == 1 and kept[0]["finding"] == "Lost line." and kept[0]["anchor"] is None
+    assert note["unanchored"] == 1
+    assert note["usage"]["calls"] == 2
+
+
+def test_a_bad_line_put_right_on_the_reask_is_anchored():
+    lines = lines_of(10)
+    gateway = FakeGateway([answer(item(0)), json.dumps({"items": [item(7)]})])
+    note = risknotes.note_document("a.txt", lines, gateway, None, HAIKU_CODE, "high")
+    [found] = note["items"]
+    assert found["anchor"] == "a.txt#l7" and not found["unanchored"]
+    assert note["unanchored"] == 0
+
+
+def test_a_reply_cut_off_is_an_error_for_that_document_and_never_halved():
+    lines = lines_of(10)
+    gateway = FakeGateway([NoReply("cut", tokens_in=5000, tokens_out=32000, cut_off=True)])
+    note = risknotes.note_document("a.txt", lines, gateway, None, HAIKU_CODE, "high")
+    assert len(gateway.calls) == 1
+    assert "cut off" in note["error"]
+    assert note["items"] == []
+    assert note["usage"]["tokens_out"] == 32000
+
+
+# ---------------------------------------------------------------- the 100K line
+
+
+def big_document(blocks: int, lines_per_block: int, width: int) -> list[str]:
+    out = []
+    for b in range(blocks):
+        out += [f"{b:05d} " + "x" * width for _ in range(lines_per_block)]
+        out.append("")
+    return out
+
+
+def test_a_document_under_the_line_is_never_split():
+    lines = big_document(30, 40, 300)  # about 92,000 tokens
+    assert risknotes.prompt_tokens("a.txt", lines, 1, len(lines)) < risknotes.PROMPT_LIMIT
+    assert risknotes.parts("a.txt", lines) == [(1, len(lines))]
+
+
+def test_a_document_over_the_line_is_split_at_section_boundaries_into_the_fewest_parts():
+    lines = big_document(60, 40, 300)  # about 185,000 tokens
+    whole = risknotes.prompt_tokens("a.txt", lines, 1, len(lines))
+    assert whole > risknotes.PROMPT_LIMIT
+    found = risknotes.parts("a.txt", lines)
+    assert len(found) == -(-whole // risknotes.PROMPT_LIMIT) == 2
+    assert found[0][0] == 1 and found[-1][1] == len(lines)
+    for (_, last), (first, _) in zip(found, found[1:]):
+        assert first == last + 1
+        assert lines[first - 2] == ""  # each later part starts on a block after a blank line
+    for first, last in found:
+        assert risknotes.prompt_tokens("a.txt", lines, first, last) < risknotes.PROMPT_LIMIT
+
+
+def test_each_part_is_its_own_call_with_the_documents_own_line_numbers():
+    lines = big_document(60, 40, 300)
+    found = risknotes.parts("a.txt", lines)
+    gateway = FakeGateway([answer(item(5)), answer(item(found[1][0] + 2))])
+    note = risknotes.note_document("a.txt", lines, gateway, None, HAIKU_CODE, "high")
+    assert len(gateway.calls) == 2
+    assert f"L{found[1][0]}: " in gateway.calls[1]["messages"][-1]["content"]
+    assert [i["anchor"] for i in note["items"]] == ["a.txt#l5", f"a.txt#l{found[1][0] + 2}"]
+
+
+# ---------------------------------------------------------------- the command and money
+
+
+def small_room(tmp_path: Path) -> Path:
+    room = tmp_path / "room"
+    room.mkdir()
+    (room / "a.txt").write_text("\n".join(lines_of(10)), encoding="utf-8")
+    (room / "b.txt").write_text("\n".join(lines_of(5)), encoding="utf-8")
+    return room
+
+
+def test_without_yes_the_estimate_is_printed_and_nothing_is_sent(tmp_path, capsys):
+    room = small_room(tmp_path)
+    ledger = write_ledger(tmp_path / "LEDGER.md")
+    before = ledger.path.read_text(encoding="utf-8")
+    gateway = FakeGateway([AssertionError("nothing may be sent")])
+    out = tmp_path / "out"
+    code = risknotes.main([str(room), str(out), "--docs", "a.txt", "b.txt", "--model", HAIKU_CODE],
+                          gateway=gateway, ledger=ledger)
+    printed = capsys.readouterr().out
+    assert code == 0
+    assert "estimate" in printed and "tokens in" in printed and "$" in printed
+    assert gateway.calls == []
+    assert not out.exists() or not any(out.iterdir())
+    assert ledger.path.read_text(encoding="utf-8") == before
+
+
+def test_with_yes_one_json_per_document_a_summary_and_one_ledger_row(tmp_path, capsys):
+    room = small_room(tmp_path)
+    ledger = write_ledger(tmp_path / "LEDGER.md")
+    gateway = FakeGateway([answer(item(2)), answer(item(4))])
+    out = tmp_path / "out"
+    code = risknotes.main([str(room), str(out), "--docs", "a.txt", "b.txt", "--model", HAIKU_CODE,
+                           "--effort", "medium", "--phase", "9", "--yes", "--workers", "1"],
+                          gateway=gateway, ledger=ledger)
+    assert code == 0
+    assert all(call["effort"] == "medium" for call in gateway.calls)
+    for doc in ("a.txt", "b.txt"):
+        note = json.loads((out / f"{doc}.json").read_text(encoding="utf-8"))
+        assert note["doc"] == doc and note["items"] and note["doc_tokens"] > 0
+        assert set(note["usage"]) >= {"calls", "tokens_in", "tokens_out", "dollars", "seconds"}
+    summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    assert summary["documents"] == 2 and summary["calls"] == 2 and summary["items"] == 2
+    rows = ledger.rows()
+    assert len(rows) == 2 and rows[-1]["phase"] == "9" and rows[-1]["model"] == HAIKU_CODE
+    assert rows[-1]["tokens_in"] == 2000
+
+
+def test_the_default_model_and_effort():
+    assert risknotes.DEFAULT_MODEL == "anthropic/claude-haiku-5-5"
+    assert risknotes.DEFAULT_EFFORT == "high"
+    args = risknotes.parse_args(["r", "o", "--docs", "a.txt"])
+    assert args.model == risknotes.DEFAULT_MODEL and args.effort == "high"
+
+
+def test_past_the_phase_cap_nothing_is_sent(tmp_path, capsys, monkeypatch):
+    room = small_room(tmp_path)
+    ledger = write_ledger(tmp_path / "LEDGER.md")
+    monkeypatch.setitem(risknotes.PHASE_CAPS, 9, 0.0)
+    gateway = FakeGateway([AssertionError("nothing may be sent")])
+    code = risknotes.main([str(room), str(tmp_path / "out"), "--docs", "a.txt", "--model",
+                           "deepseek/deepseek-v4-flash-0731", "--phase", "9", "--yes"],
+                          gateway=gateway, ledger=ledger)
+    assert code == 1
+    assert gateway.calls == []
+    assert len(ledger.rows()) == 1
+
+
+# ---------------------------------------------------------------- the per-call effort
+
+
+def test_an_effort_given_to_complete_reaches_claude_code_and_none_keeps_the_default():
+    runner = FakeRunner(lambda args, stdin: cli_reply('{"a": 1}', model="claude-haiku-5-5"))
+    gateway = Gateway(api_key="k", rate_limit_waits=(), claude_code=ClaudeCode(runner=runner, pause=0.0))
+    messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    gateway.complete(HAIKU_CODE, messages, max_tokens=100, effort="high")
+    gateway.complete(HAIKU_CODE, messages, max_tokens=100)
+    first, second = (call["args"] for call in runner.calls)
+    assert first[first.index("--effort") + 1] == "high"
+    assert second[second.index("--effort") + 1] == "low"
+
+
+def test_an_effort_given_to_complete_reaches_open_router_reasoning():
+    transport = FakeTransport([reply('{"a": 1}'), reply('{"a": 1}')])
+    gateway = Gateway(api_key="k", transport=transport)
+    messages = [{"role": "user", "content": "u"}]
+    gateway.complete("z-ai/glm-5.3-flash", messages, max_tokens=100, effort="high")
+    gateway.complete("z-ai/glm-5.3-flash", messages, max_tokens=100)
+    first, second = (json.loads(r.content) for r in transport.requests)
+    assert first["reasoning"] == {"effort": "high"}
+    assert second["reasoning"] == {"effort": "low"}
+
+
+# ---------------------------------------------------------------- compare
+
+
+def test_compare_counts_old_tree_findings_covered_by_new_items(tmp_path, capsys):
+    old = tmp_path / "old"
+    (old / "notes").mkdir(parents=True)
+    findings = [
+        {"doc": "a.txt", "finding": "inside the range", "anchor": "a.txt#l10"},
+        {"doc": "a.txt", "finding": "near the line", "anchor": "a.txt#l50"},
+        {"doc": "a.txt", "finding": "far away bonus", "anchor": "a.txt#l200"},
+        {"doc": "z.txt", "finding": "another document", "anchor": "z.txt#l1"},
+    ]
+    (old / "tree.json").write_text(json.dumps({"groups": [{"findings": findings}]}), encoding="utf-8")
+    (old / "notes" / "a.txt.json").write_text(json.dumps(
+        {"doc": "a.txt", "what": "w", "flags": [{"quote": "q" * 4000}],
+         "usage": {"calls": 9, "tokens_in": 90000, "tokens_out": 40000, "dollars": 0.1, "seconds": 5}}),
+        encoding="utf-8")
+    new = tmp_path / "new"
+    new.mkdir()
+    note = {"doc": "a.txt", "what": "w", "doc_tokens": 5000, "unanchored": 0, "error": None,
+            "items": [dict(item(8, 12), anchor="a.txt#l8", quote="x", unanchored=False),
+                      dict(item(45, 45), anchor="a.txt#l45", quote="y", unanchored=False),
+                      dict(item(200), anchor=None, quote="", unanchored=True)],
+            "usage": {"calls": 1, "tokens_in": 6000, "tokens_out": 500, "dollars": 0.0, "seconds": 3}}
+    (new / "a.txt.json").write_text(json.dumps(note), encoding="utf-8")
+    (new / "summary.json").write_text("{}", encoding="utf-8")
+
+    result = risknotes.compare(new, old)
+    printed = capsys.readouterr().out
+    [row] = result["documents"]
+    assert row["doc"] == "a.txt"
+    assert row["old_findings"] == 3 and row["covered"] == 2
+    assert [f["finding"] for f in row["uncovered"]] == ["far away bonus"]
+    assert row["old"]["calls"] == 9 and row["new"]["calls"] == 1
+    assert row["old"]["note_tokens"] > row["new"]["note_tokens"]
+    assert row["doc_tokens"] == 5000
+    assert result["totals"]["covered"] == 2 and result["totals"]["old_findings"] == 3
+    assert "far away bonus" in printed
+
+
+def test_compare_is_a_command(tmp_path, capsys):
+    old = tmp_path / "old"
+    old.mkdir()
+    (old / "tree.json").write_text(json.dumps({"groups": []}), encoding="utf-8")
+    new = tmp_path / "new"
+    new.mkdir()
+    assert risknotes.main(["compare", str(new), str(old)]) == 0
