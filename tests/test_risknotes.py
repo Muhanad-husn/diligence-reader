@@ -231,8 +231,15 @@ def test_a_document_the_endpoint_counts_under_the_step_is_one_part_and_one_count
 
 def test_a_part_the_endpoint_counts_over_the_step_is_cut_again():
     lines = big_document(60, 40, 300)
-    found = risknotes.plan_parts("a.txt", lines, FakeGateway([], counter=real_count(1.9)), HAIKU_CODE)
-    assert len(found) >= 3
+    uniform = real_count(1.5)
+
+    def denser_later(system, messages):
+        # A part that starts at line 1 counts at 1.5, any later part at 2.4 (1.6 times that).
+        first = "\nL1: " in messages[0]["content"]
+        return uniform(system, messages) if first else int(uniform(system, messages) * 1.6)
+
+    found = risknotes.plan_parts("a.txt", lines, FakeGateway([], counter=denser_later), HAIKU_CODE)
+    assert len(found) >= 4
     assert all(tokens < risknotes.PROMPT_LIMIT for _, _, tokens in found)
 
 

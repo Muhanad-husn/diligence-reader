@@ -242,9 +242,11 @@ class NoReply(Exception):
         seconds: float = 0.0,
         cut_off: bool = False,
         cost: float | None = None,
+        draws: int = 0,
     ):
         super().__init__(message)
         self.cost = cost
+        self.draws = draws
         self.tokens_in = tokens_in
         self.tokens_out = tokens_out
         self.seconds = seconds
@@ -261,6 +263,7 @@ class Completion:
     seconds: float
     model: str
     cost: float | None = None
+    draws: int = 1
 
 
 def stops_every_call(exc: BaseException) -> bool:
@@ -606,8 +609,16 @@ class Gateway:
         response.raise_for_status()
         return response.json(), time.monotonic() - started
 
+    def count_tokens(self, model: str, system: str, messages: list[dict]) -> int | None:
+        """The tokens of a prompt, counted free before any paid call: the Anthropic Messages
+        count_tokens endpoint for an anthropic/ id. None for a route with no counter
+        (OpenRouter, claude-code/, and bedrock/, whose count endpoint takes another shape), so
+        a caller falls back to its own estimate."""
+        return None
+
     def complete(
-        self, model: str, messages: list[dict], max_tokens: int, json: bool = True, effort: str | None = None
+        self, model: str, messages: list[dict], max_tokens: int, json: bool = True, effort: str | None = None,
+        redraw: bool = True,
     ) -> Completion:
         """Sends one chat completion and returns its text with the reported usage.
 
@@ -621,6 +632,9 @@ class Gateway:
         httpx.HTTPStatusError when the gateway answers outside the 2xx range. A claude-code/ id
         goes to headless Claude Code instead, through ClaudeCode.complete, and one that
         CLAUDE_CODE_MODELS does not hold raises KeyError before anything is sent.
+        redraw false says a reply with no text, or cut off by max_tokens, is not drawn again: it
+        is one draw and raises NoReply at once. The completion and the NoReply carry draws, the
+        number of requests paid for.
         """
         if model.startswith(CLAUDE_CODE_PREFIX):
             if model not in CLAUDE_CODE_MODELS:
@@ -646,7 +660,7 @@ class Gateway:
         refused: list[str] = []
         costs: list[float | None] = []
         all_cut_off = True
-        for _ in range(MAX_DRAWS):
+        for _ in range(MAX_DRAWS if redraw else 1):
             data, took = self._send(body)
             seconds += took
             usage = data.get("usage") or {}
@@ -665,6 +679,7 @@ class Gateway:
                     seconds=seconds,
                     model=model,
                     cost=reported_cost(costs),
+                    draws=len(costs),
                 )
             all_cut_off = all_cut_off and finish_reason == CUT_OFF
             # OpenRouter names the provider that served the call at the top of the body, so
@@ -679,6 +694,7 @@ class Gateway:
             seconds=seconds,
             cut_off=all_cut_off,
             cost=reported_cost(costs),
+            draws=len(costs),
         )
 
 
