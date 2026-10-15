@@ -251,9 +251,11 @@ class NoReply(Exception):
         seconds: float = 0.0,
         cut_off: bool = False,
         cost: float | None = None,
+        draws: int = 0,
     ):
         super().__init__(message)
         self.cost = cost
+        self.draws = draws
         self.tokens_in = tokens_in
         self.tokens_out = tokens_out
         self.seconds = seconds
@@ -272,6 +274,7 @@ class Completion:
     cost: float | None = None
     cache_read: int = 0
     cache_write: int = 0
+    draws: int = 1
 
 
 class ProviderError(Exception):
@@ -675,6 +678,15 @@ class Gateway:
         response.raise_for_status()
         return response.json(), time.monotonic() - started
 
+    def count_tokens(self, model: str, system: str, messages: list[dict]) -> int | None:
+        """The tokens of a prompt, counted free before any paid call: the Anthropic Messages
+        count_tokens endpoint for an anthropic/ id. None for a route with no counter
+        (OpenRouter, claude-code/, and bedrock/, whose count endpoint takes another shape), so
+        a caller falls back to its own estimate."""
+        if models.provider_of(model) != models.ANTHROPIC or model.startswith(CLAUDE_CODE_PREFIX):
+            return None
+        return self._provider(model).count_tokens(model, system, messages)
+
     def complete(
         self,
         model: str,
@@ -684,6 +696,7 @@ class Gateway:
         batch: bool = False,
         reask: bool = False,
         effort: str | None = None,
+        redraw: bool = True,
     ) -> Completion:
         """Sends one chat completion and returns its text with the reported usage.
 
@@ -703,6 +716,9 @@ class Gateway:
         anthropic/ call through the Message Batches API and raises ValueError for any other model.
         reask says the same conversation may be asked again: a direct provider then caches the
         first user message, so the second ask reads it. Other routes ignore it.
+        redraw false says a reply with no text, or cut off by max_tokens, is not drawn again: it
+        is one draw and raises NoReply at once. The completion and the NoReply carry draws, the
+        number of requests paid for.
         """
         provider = models.provider_of(model)
         if batch and provider != models.ANTHROPIC:
@@ -716,7 +732,7 @@ class Gateway:
         if provider in (models.ANTHROPIC, models.BEDROCK):
             if provider == models.BEDROCK and model not in models.BEDROCK_IDS:
                 raise KeyError(model)
-            return self._complete_direct(model, messages, max_tokens, batch, reask, effort)
+            return self._complete_direct(model, messages, max_tokens, batch, reask, effort, redraw)
         if not self.api_key:
             raise ProviderError(401, "OPENROUTER_API_KEY is not set")
         body = {
@@ -737,7 +753,7 @@ class Gateway:
         refused: list[str] = []
         costs: list[float | None] = []
         all_cut_off = True
-        for _ in range(MAX_DRAWS):
+        for _ in range(MAX_DRAWS if redraw else 1):
             data, took = self._send(body)
             seconds += took
             usage = data.get("usage") or {}
@@ -756,6 +772,7 @@ class Gateway:
                     seconds=seconds,
                     model=model,
                     cost=reported_cost(costs),
+                    draws=len(costs),
                 )
             all_cut_off = all_cut_off and finish_reason == CUT_OFF
             # OpenRouter names the provider that served the call at the top of the body, so
@@ -770,11 +787,12 @@ class Gateway:
             seconds=seconds,
             cut_off=all_cut_off,
             cost=reported_cost(costs),
+            draws=len(costs),
         )
 
     def _complete_direct(
         self, model: str, messages: list[dict], max_tokens: int, batch: bool, reask: bool = False,
-        effort: str | None = None,
+        effort: str | None = None, redraw: bool = True,
     ) -> Completion:
         """Draws from the Anthropic API or Bedrock, twice at most, as OpenRouter's draws are:
         a draw with no text or cut off by the cap is drawn again, and two of them raise NoReply.
@@ -783,7 +801,7 @@ class Gateway:
         draws = []
         refused: list[str] = []
         all_cut_off = True
-        for _ in range(MAX_DRAWS):
+        for _ in range(MAX_DRAWS if redraw else 1):
             draw = provider.draw(model, messages, max_tokens, batch=batch, reask=reask, effort=effort)
             draws.append(draw)
             if draw.text and draw.stop != CUT_OFF:
@@ -798,6 +816,7 @@ class Gateway:
                 seconds=sum(d.seconds for d in draws),
                 cut_off=all_cut_off,
                 cost=sum(d.cost for d in draws),
+                draws=len(draws),
             )
         return Completion(
             text=draws[-1].text,
@@ -808,6 +827,7 @@ class Gateway:
             cost=sum(d.cost for d in draws),
             cache_read=sum(d.cache_read for d in draws),
             cache_write=sum(d.cache_write for d in draws),
+            draws=len(draws),
         )
 
 

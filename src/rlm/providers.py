@@ -285,6 +285,11 @@ class MessagesProvider:
         with self.client().messages.stream(**params) as stream:
             return stream.get_final_message()
 
+    def count_tokens(self, model: str, system: str, messages: list[dict]) -> int | None:
+        """The tokens of a prompt, counted free. None where the provider has no counter of this
+        shape."""
+        return None
+
     def draw(
         self, model: str, messages: list[dict], max_tokens: int, batch: bool = False, reask: bool = False,
         effort: str | None = None,
@@ -354,6 +359,23 @@ class AnthropicProvider(MessagesProvider):
 
     def model_id(self, model: str) -> str:
         return models.anthropic_model_id(model)
+
+    def count_tokens(self, model: str, system: str, messages: list[dict]) -> int:
+        """The input tokens of a system text and turns, from the Messages count_tokens endpoint.
+        It is free and draws nothing. A failure with an HTTP status is a ProviderError."""
+        params = {
+            "model": self.model_id(model),
+            "messages": [{"role": turn["role"], "content": turn["content"]}
+                         for turn in messages if turn["role"] != "system"],
+        }
+        if system:
+            params["system"] = system
+        try:
+            return int(self.client().messages.count_tokens(**params).input_tokens)
+        except ProviderError:
+            raise
+        except Exception as exc:
+            raise provider_error(self.name, exc) from exc
 
     def queue(self) -> BatchQueue:
         """The batch queue of this provider's client, made on first use."""
