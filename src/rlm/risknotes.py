@@ -1,0 +1,557 @@
+"""Risk notes: one contract, one call, a short answer that points at lines.
+
+The note step of notes.py asks the model to copy every flag, figure and name with a verbatim
+quote, so its reply is as long as the document. On the 70-contract sealed room it made 639
+calls, read 7.4 times and wrote 4.1 times the room, and cost $1.82 against a $0.29 estimate.
+This step asks a question whose answer is short by nature and lets code do the copying.
+
+1. One contract, one call. The whole document goes in one call, each line prefixed `L<n>: `
+   with the number ingest gives it, so `<doc>#l<n>` is the anchor of line n. Only a document
+   whose prompt would pass PROMPT_LIMIT tokens, Haiku 5.5's price step, is split, at a block
+   boundary (a blank line, where ingest starts a section), into the fewest parts under it.
+2. The model is the buy-side reader of one contract and lists every term in one category of
+   consequence: change of control, debt, default, termination or assignment, consent,
+   indemnity, compensation, related party. Each item names its line, its last line, a tier,
+   the amount as written, a kind and one sentence. It copies nothing.
+3. Code builds each item's quote from the document's own lines and its anchor from the line.
+   An item whose line is outside the document is asked about once more in the same
+   conversation; if still outside, it is kept with its finding, marked unanchored and counted.
+4. The reply cap is MAX_TOKENS, far above a short answer. A reply still cut off is an error
+   for that document: nothing is halved and nothing is drawn again here.
+5. Money: the estimate is printed before any call, and without --yes nothing else happens.
+   With --yes the calls are one batch of the ledger, booked as one row under --phase, and the
+   phase cap refuses before anything is sent.
+
+`compare` reads a new run beside an old one, for the same documents, and makes no call.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from rlm.gateway import (
+    PHASE_CAPS,
+    CapExceeded,
+    Completion,
+    Gateway,
+    Ledger,
+    NoReply,
+    call_dollars,
+    estimate_tokens,
+    price,
+    priced,
+    stops_every_call,
+)
+from rlm.notes import note_name
+from rlm.sections import line_anchor
+
+DEFAULT_MODEL = "anthropic/claude-haiku-5-5"
+DEFAULT_EFFORT = "high"
+PHASE = 9
+
+# Haiku 5.5's price step: a prompt past this many tokens is priced at the higher rate.
+PROMPT_LIMIT = 100_000
+
+# The reply cap: generous, so a short answer never meets it.
+MAX_TOKENS = 32_000
+
+# The output tokens one call is estimated at, for the printed estimate and the cap check.
+ESTIMATED_OUT = 3_000
+
+# The length a quote is cut to for display. It never drops an item.
+QUOTE_DISPLAY = 600
+
+# How far, in lines, an old finding may stand from a new item's line and still be covered.
+NEAR = 5
+
+WORKERS = 4
+
+SYSTEM = """You are the buy-side diligence reader of one contract, for an acquisition of the company \
+that is a party to it. Your job is coverage of one concrete category, not judging importance.
+
+List every term that gives any party money, a right or a duty when the company is sold or \
+changes control, borrows or secures debt, defaults, ends or assigns a contract, needs a consent, \
+indemnifies, pays or accelerates compensation, or deals with a related party. Include small ones.
+
+Each line of the contract starts with its number, as L<n>: . For each term give:
+- line: the number of the line where the term's decisive words stand
+- end_line: the number of the last line of those words, the same line or a later one
+- tier: high, medium or low, by what the term can cost a buyer
+- amount: the money figure as the contract writes it, or null
+- kind: one of change of control, debt, default, termination or assignment, consent, \
+indemnity, compensation, related party
+- finding: one sentence naming the parties, the trigger and the figures as the contract \
+writes them
+
+Point at the lines; the reader copies the words from there, so write no quotes. Also give \
+what: one sentence saying what the document is.
+
+Answer with one JSON object and nothing else:
+{"what": "...", "items": [{"line": 12, "end_line": 14, "tier": "high", "amount": "$1,000,000", \
+"kind": "change of control", "finding": "..."}]}"""
+
+REASK = """These items name a line outside the contract, which runs from L1 to L{last}:
+{listed}
+Give each of them again with the number of the line where its decisive words stand, in the \
+same order, as one JSON object: {{"items": [...]}}, each item with line, end_line, tier, \
+amount, kind and finding."""
+
+# The fields the model writes for an item.
+MODEL_FIELDS = ("line", "end_line", "tier", "amount", "kind", "finding")
+
+_BLANK = re.compile(r"^\s*$")
+_LINE_ANCHOR = re.compile(r"#l(\d+)$")
+
+
+# ---------------------------------------------------------------- the document
+
+
+def read_lines(path: Path) -> list[str]:
+    """The document's lines, numbered from 1 the way ingest numbers them."""
+    return Path(path).read_text(encoding="utf-8").split("\n")
+
+
+def anchor(doc: str, line: int) -> str:
+    """The anchor of one line of a text document."""
+    return line_anchor(doc, line)
+
+
+def numbered(lines: list[str], first: int, last: int) -> str:
+    """Lines first to last, 1-based and inclusive, each prefixed with `L<n>: `."""
+    return "\n".join(f"L{n}: {lines[n - 1]}" for n in range(first, last + 1))
+
+
+def header(doc: str, lines: list[str], first: int, last: int) -> str:
+    """The head of a call's user turn: the document's name and the lines the call carries."""
+    return f"Contract: {doc}\nLines L{first} to L{last} of L{len(lines)}.\n\n"
+
+
+def user_message(doc: str, lines: list[str], first: int, last: int) -> str:
+    """The user turn of one call: its head and the numbered lines."""
+    return header(doc, lines, first, last) + numbered(lines, first, last)
+
+
+def prompt_tokens(doc: str, lines: list[str], first: int, last: int) -> int:
+    """The estimated tokens of the prompt that carries lines first to last: the system prompt's
+    and the user turn's, each as estimate_tokens reads the string, counted without building it."""
+    head = len(header(doc, lines, first, last))
+    body = sum(len(f"L{n}: ") + len(lines[n - 1]) for n in range(first, last + 1)) + (last - first)
+    return estimate_tokens(SYSTEM) + -(-(head + body) // 4)
+
+
+def block_starts(lines: list[str]) -> list[int]:
+    """The 1-based numbers of the lines that start a block, as ingest sections the text."""
+    starts = []
+    previous_blank = True
+    for number, line in enumerate(lines, start=1):
+        blank = bool(_BLANK.match(line))
+        if not blank and previous_blank:
+            starts.append(number)
+        previous_blank = blank
+    return starts
+
+
+def parts(doc: str, lines: list[str], limit: int = PROMPT_LIMIT) -> list[tuple[int, int]]:
+    """The line ranges the document is sent in: the whole document when its prompt is under
+    limit, else the fewest ranges under it, each cut where a block starts. A single block over
+    the limit is cut between lines."""
+    last = len(lines)
+    if prompt_tokens(doc, lines, 1, last) < limit:
+        return [(1, last)]
+    cuts = [start for start in block_starts(lines) if start > 1]
+    found = []
+    first = 1
+    while first <= last:
+        # The furthest block start such that lines first..start-1 stay under the limit.
+        end = None
+        for start in cuts:
+            if start <= first:
+                continue
+            if prompt_tokens(doc, lines, first, start - 1) < limit:
+                end = start - 1
+            else:
+                break
+        if prompt_tokens(doc, lines, first, last) < limit:
+            end = last
+        if end is None:
+            end = first
+            while end < last and prompt_tokens(doc, lines, first, end + 1) < limit:
+                end += 1
+        found.append((first, end))
+        first = end + 1
+    return found
+
+
+# ---------------------------------------------------------------- one call
+
+
+def collapse(text: str) -> str:
+    """Text with every run of whitespace made one space."""
+    return " ".join(text.split())
+
+
+def quote_of(lines: list[str], line: int, end_line: int) -> str:
+    """The document's own words on lines line to end_line, collapsed, cut for display."""
+    quote = collapse(" ".join(lines[line - 1 : end_line]))
+    return quote if len(quote) <= QUOTE_DISPLAY else quote[: QUOTE_DISPLAY - 3] + "..."
+
+
+def as_line(value) -> int | None:
+    """A line number the model wrote, as an int, or None where it wrote none."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and re.fullmatch(r"\s*L?\d+\s*", value):
+        return int(value.strip().lstrip("L"))
+    return None
+
+
+def in_document(raw: dict, count: int) -> bool:
+    """Says whether an item's line stands in a document of count lines."""
+    line = as_line(raw.get("line")) if isinstance(raw, dict) else None
+    return line is not None and 1 <= line <= count
+
+
+def build_item(doc: str, lines: list[str], raw: dict) -> dict:
+    """One item: the model's fields, and the quote and anchor code builds from its lines."""
+    found = {field: raw.get(field) for field in MODEL_FIELDS}
+    if not in_document(raw, len(lines)):
+        return {**found, "anchor": None, "quote": "", "unanchored": True}
+    line = as_line(raw.get("line"))
+    end_line = as_line(raw.get("end_line"))
+    end_line = line if end_line is None or end_line < line else min(end_line, len(lines))
+    found.update(line=line, end_line=end_line)
+    return {**found, "anchor": anchor(doc, line), "quote": quote_of(lines, line, end_line), "unanchored": False}
+
+
+def parse_reply(text: str) -> dict:
+    """The reply's JSON object. Raises ValueError when it is not one."""
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("the reply is not a JSON object")
+    items = data.get("items")
+    if items is None:
+        items = []
+    if not isinstance(items, list):
+        raise ValueError("the reply's items is not a list")
+    return {"what": data.get("what"), "items": [entry for entry in items if isinstance(entry, dict)]}
+
+
+class Usage:
+    """The calls, tokens, dollars and seconds one document took."""
+
+    def __init__(self):
+        self.calls = 0
+        self.tokens_in = 0
+        self.tokens_out = 0
+        self.dollars = 0.0
+        self.seconds = 0.0
+
+    def add(self, completion: Completion, batch) -> None:
+        if batch is not None:
+            batch.record(completion)
+        self.calls += 1
+        self.tokens_in += completion.tokens_in
+        self.tokens_out += completion.tokens_out
+        self.seconds += completion.seconds
+        try:
+            self.dollars += call_dollars(completion)
+        except KeyError:
+            pass
+
+    def record(self) -> dict:
+        return {"calls": self.calls, "tokens_in": self.tokens_in, "tokens_out": self.tokens_out,
+                "dollars": round(self.dollars, 6), "seconds": round(self.seconds, 3)}
+
+
+def ask(gateway, model: str, effort: str, messages: list[dict], usage: Usage, batch) -> dict:
+    """One call and its parsed reply. A NoReply is booked and raised again."""
+    try:
+        completion = gateway.complete(model, messages, max_tokens=MAX_TOKENS, effort=effort)
+    except NoReply as exc:
+        usage.add(Completion("", exc.tokens_in, exc.tokens_out, exc.seconds, model, cost=exc.cost), batch)
+        raise
+    usage.add(completion, batch)
+    messages.append({"role": "assistant", "content": completion.text})
+    return parse_reply(completion.text)
+
+
+def ask_part(doc: str, lines: list[str], first: int, last: int, gateway, batch, model: str,
+             effort: str, usage: Usage) -> tuple[str | None, list[dict]]:
+    """One part's call, and the re-ask of its items whose line is outside the document."""
+    messages = [{"role": "system", "content": SYSTEM},
+                {"role": "user", "content": user_message(doc, lines, first, last)}]
+    reply = ask(gateway, model, effort, messages, usage, batch)
+    items = reply["items"]
+    bad = [index for index, raw in enumerate(items) if not in_document(raw, len(lines))]
+    if bad:
+        listed = "\n".join(
+            f"- line {items[index].get('line')!r}: {items[index].get('finding')}" for index in bad
+        )
+        messages.append({"role": "user", "content": REASK.format(last=len(lines), listed=listed)})
+        try:
+            again = ask(gateway, model, effort, messages, usage, batch)["items"]
+        except ValueError:
+            again = []
+        for index, raw in zip(bad, again):
+            if in_document(raw, len(lines)):
+                items[index] = raw
+    return reply["what"], items
+
+
+def note_document(doc: str, lines: list[str], gateway, batch, model: str, effort: str) -> dict:
+    """The risk note of one document: what it is, its items, the unanchored count, any error,
+    the document's estimated tokens and the usage."""
+    usage = Usage()
+    started = time.monotonic()
+    whats: list[str] = []
+    items: list[dict] = []
+    error = None
+    ranges = parts(doc, lines)
+    for first, last in ranges:
+        try:
+            what, raw_items = ask_part(doc, lines, first, last, gateway, batch, model, effort, usage)
+        except NoReply as exc:
+            reason = "the reply was cut off at its cap" if exc.cut_off else "no reply"
+            error = f"lines {first} to {last}: {reason}: {exc}"
+            break
+        except ValueError as exc:
+            error = f"lines {first} to {last}: the reply is not the JSON asked for: {exc}"
+            break
+        except Exception as exc:
+            if stops_every_call(exc):
+                raise
+            error = f"lines {first} to {last}: {type(exc).__name__}: {exc}"
+            break
+        if isinstance(what, str) and what.strip():
+            whats.append(what.strip())
+        items += [build_item(doc, lines, raw) for raw in raw_items]
+    record = usage.record()
+    if not record["seconds"]:
+        record["seconds"] = round(time.monotonic() - started, 3)
+    return {
+        "doc": doc,
+        "what": whats[0] if whats else None,
+        "items": items,
+        "unanchored": sum(1 for found in items if found["unanchored"]),
+        "error": error,
+        "doc_tokens": estimate_tokens("\n".join(lines)),
+        "parts": len(ranges),
+        "usage": record,
+    }
+
+
+# ---------------------------------------------------------------- the run
+
+
+def estimate(room: Path, docs: list[str]) -> tuple[int, int, int]:
+    """The estimated tokens in, tokens out and calls of a run over docs."""
+    tokens_in = 0
+    calls = 0
+    for doc in docs:
+        lines = read_lines(room / doc)
+        for first, last in parts(doc, lines):
+            tokens_in += prompt_tokens(doc, lines, first, last)
+            calls += 1
+    return tokens_in, calls * ESTIMATED_OUT, calls
+
+
+def run(room: Path, out_dir: Path, docs: list[str], gateway, ledger, phase: int, model: str,
+        effort: str, workers: int = WORKERS) -> dict:
+    """Notes every document of docs in one ledger batch and writes one JSON per document and
+    summary.json under out_dir. Raises CapExceeded before anything is sent past the cap."""
+    tokens_in, tokens_out, _ = estimate(room, docs)
+    with ledger.batch(f"{room.name}-risknotes", phase, model, tokens_in, tokens_out) as batch:
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        def one(doc: str) -> dict:
+            note = note_document(doc, read_lines(room / doc), gateway, batch, model, effort)
+            note.update(model=model, effort=effort)
+            (out_dir / note_name(doc)).write_text(
+                json.dumps(note, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            return note
+
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            written = list(pool.map(one, docs))
+    summary = {
+        "model": model,
+        "effort": effort,
+        "phase": phase,
+        "documents": len(written),
+        "items": sum(len(note["items"]) for note in written),
+        "unanchored": sum(note["unanchored"] for note in written),
+        "errors": {note["doc"]: note["error"] for note in written if note["error"]},
+        "calls": sum(note["usage"]["calls"] for note in written),
+        "tokens_in": sum(note["usage"]["tokens_in"] for note in written),
+        "tokens_out": sum(note["usage"]["tokens_out"] for note in written),
+        "dollars": round(sum(note["usage"]["dollars"] for note in written), 6),
+        "seconds": round(sum(note["usage"]["seconds"] for note in written), 3),
+        "doc_tokens": sum(note["doc_tokens"] for note in written),
+    }
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    return summary
+
+
+# ---------------------------------------------------------------- compare
+
+
+def line_of(anchor_text: str) -> int | None:
+    """The line an `<doc>#l<n>` anchor names, or None for another shape."""
+    match = _LINE_ANCHOR.search(anchor_text or "")
+    return int(match.group(1)) if match else None
+
+
+def covered(line: int, items: list[dict]) -> bool:
+    """Says whether an old finding at line falls inside a new item's lines or within NEAR of
+    its line."""
+    for found in items:
+        if found.get("unanchored") or found.get("line") is None:
+            continue
+        start, end = found["line"], found.get("end_line") or found["line"]
+        if start <= line <= end or abs(line - start) <= NEAR:
+            return True
+    return False
+
+
+def old_tree_findings(old_run: Path) -> list[dict]:
+    """Every finding the old run's tree kept, in file order."""
+    path = old_run / "tree.json"
+    if not path.exists():
+        return []
+    built = json.loads(path.read_text(encoding="utf-8"))
+    return [finding for group in built.get("groups", []) for finding in group.get("findings", [])]
+
+
+def compare(out_dir: Path, old_run: Path) -> dict:
+    """Reads the new risk notes beside the old run's notes and tree for the same documents,
+    prints one block per document and the totals, and returns them. The old note's size is
+    its JSON without usage; the new note's is what the model wrote, its items' own fields and
+    what, since the quotes are built by code."""
+    findings = old_tree_findings(old_run)
+    rows = []
+    for path in sorted(out_dir.glob("*.json")):
+        if path.name == "summary.json":
+            continue
+        note = json.loads(path.read_text(encoding="utf-8"))
+        doc = note["doc"]
+        old_path = old_run / "notes" / note_name(doc)
+        old_note = json.loads(old_path.read_text(encoding="utf-8")) if old_path.exists() else {}
+        old_usage = old_note.get("usage") or {}
+        written = {"what": note.get("what"),
+                   "items": [{field: found.get(field) for field in MODEL_FIELDS} for found in note["items"]]}
+        mine = [finding for finding in findings if finding.get("doc") == doc]
+        missed = [finding for finding in mine
+                  if line_of(finding.get("anchor")) is None or not covered(line_of(finding["anchor"]), note["items"])]
+        rows.append({
+            "doc": doc,
+            "doc_tokens": note.get("doc_tokens", 0),
+            "old": {
+                "note_tokens": estimate_tokens(json.dumps(
+                    {k: v for k, v in old_note.items() if k != "usage"}, ensure_ascii=False)) if old_note else 0,
+                "calls": old_usage.get("calls", 0),
+                "tokens_in": old_usage.get("tokens_in", 0),
+                "tokens_out": old_usage.get("tokens_out", 0),
+            },
+            "new": {
+                "note_tokens": estimate_tokens(json.dumps(written, ensure_ascii=False)),
+                "calls": note["usage"]["calls"],
+                "tokens_in": note["usage"]["tokens_in"],
+                "tokens_out": note["usage"]["tokens_out"],
+            },
+            "items": len(note["items"]),
+            "unanchored": note.get("unanchored", 0),
+            "error": note.get("error"),
+            "old_findings": len(mine),
+            "covered": len(mine) - len(missed),
+            "uncovered": [{"anchor": f.get("anchor"), "finding": f.get("finding")} for f in missed],
+        })
+    totals = {"documents": len(rows), "doc_tokens": sum(r["doc_tokens"] for r in rows),
+              "old_findings": sum(r["old_findings"] for r in rows), "covered": sum(r["covered"] for r in rows)}
+    for side in ("old", "new"):
+        totals[side] = {key: sum(r[side][key] for r in rows) for key in ("note_tokens", "calls", "tokens_in", "tokens_out")}
+    for r in rows:
+        print(f"{r['doc']}  ({r['doc_tokens']} document tokens)")
+        for side in ("old", "new"):
+            s = r[side]
+            print(f"  {side}: note {s['note_tokens']} tokens, {s['calls']} calls, "
+                  f"{s['tokens_in']} in, {s['tokens_out']} out")
+        print(f"  new items {r['items']}, unanchored {r['unanchored']}" + (f", error: {r['error']}" if r["error"] else ""))
+        print(f"  old tree findings covered: {r['covered']} of {r['old_findings']}")
+        for f in r["uncovered"]:
+            print(f"    not covered: {f['anchor']}: {f['finding']}")
+    print(f"total: {totals['documents']} documents, {totals['doc_tokens']} document tokens")
+    for side in ("old", "new"):
+        s = totals[side]
+        print(f"  {side}: notes {s['note_tokens']} tokens, {s['calls']} calls, {s['tokens_in']} in, {s['tokens_out']} out")
+    print(f"  old tree findings covered: {totals['covered']} of {totals['old_findings']}")
+    return {"documents": rows, "totals": totals}
+
+
+# ---------------------------------------------------------------- the command
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="python -m rlm.risknotes")
+    parser.add_argument("room")
+    parser.add_argument("out_dir")
+    parser.add_argument("--docs", nargs="+", required=True)
+    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--effort", default=DEFAULT_EFFORT)
+    parser.add_argument("--phase", type=int, default=PHASE)
+    parser.add_argument("--workers", type=int, default=WORKERS)
+    parser.add_argument("--yes", action="store_true")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str], gateway: Gateway | None = None, ledger=None) -> int:
+    """Runs the step, or `compare <out_dir> <old_run_dir>`, from the command line."""
+    if argv[:1] == ["compare"]:
+        if len(argv) != 3:
+            print("usage: python -m rlm.risknotes compare <out_dir> <old_run_dir>")
+            return 2
+        compare(Path(argv[1]), Path(argv[2]))
+        return 0
+    args = parse_args(argv)
+    if args.phase not in PHASE_CAPS:
+        print(f"no such phase in the caps: {args.phase}")
+        return 2
+    if not priced(args.model):
+        print(f"no such model in the price table: {args.model}")
+        return 2
+    room = Path(args.room)
+    missing = [doc for doc in args.docs if not (room / doc).is_file()]
+    if missing:
+        print("not in the room: " + ", ".join(missing))
+        return 2
+    tokens_in, tokens_out, calls = estimate(room, args.docs)
+    print(f"estimate: {len(args.docs)} documents, {calls} calls, {tokens_in} tokens in, "
+          f"{tokens_out} tokens out, ${price(args.model, tokens_in, tokens_out):.4f} on {args.model} "
+          f"at {args.effort} effort, phase {args.phase}")
+    if not args.yes:
+        print("nothing sent; add --yes to run")
+        return 0
+    if ledger is None:
+        ledger = Ledger(Path(__file__).resolve().parents[2] / "LEDGER.md")
+    if gateway is None:
+        gateway = Gateway()
+    try:
+        summary = run(room, Path(args.out_dir), args.docs, gateway, ledger, args.phase, args.model,
+                      args.effort, args.workers)
+    except CapExceeded as exc:
+        print(f"refused: {exc}")
+        return 1
+    print(f"{summary['documents']} documents, {summary['items']} items, {summary['unanchored']} unanchored, "
+          f"{len(summary['errors'])} errors, {summary['calls']} calls, {summary['tokens_in']} in, "
+          f"{summary['tokens_out']} out, ${summary['dollars']:.4f}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
