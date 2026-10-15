@@ -384,9 +384,9 @@ def test_with_yes_one_json_per_document_a_summary_and_one_ledger_row(tmp_path, c
 
 def test_the_default_model_and_effort():
     assert risknotes.DEFAULT_MODEL == "anthropic/claude-haiku-5-5"
-    assert risknotes.DEFAULT_EFFORT == "high"
+    assert risknotes.DEFAULT_EFFORT == "medium"
     args = risknotes.parse_args(["r", "o", "--docs", "a.txt"])
-    assert args.model == risknotes.DEFAULT_MODEL and args.effort == "high"
+    assert args.model == risknotes.DEFAULT_MODEL and args.effort == "medium"
 
 
 def test_past_the_phase_cap_nothing_is_sent(tmp_path, capsys, monkeypatch):
