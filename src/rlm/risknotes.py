@@ -109,10 +109,25 @@ limits and borrowing bases, covenants and ratios, redemption or call prices and 
 regulatory approval needed to pay, redeem or transfer, transfer restrictions and who may hold \
 the securities, and obligations carried over from prior agreements.
 
+For an incomplete copy, check the signature blocks and blanks, and list each schedule, \
+exhibit, definition or agreement the contract relies on that is not in this document.
+
+The tier says what the term means for this buyer in this deal:
+- high: the acquisition itself triggers it, or it puts a stated amount at stake for the buyer \
+because of the deal. Repayment, acceleration, termination or a payout on a sale or change of \
+control, and a consent the sale needs, are high.
+- medium: a term specific to this contract that binds the buyer after closing without being \
+triggered by the deal: a guarantee, a covenant with its numbers, a related-party arrangement, \
+an indemnity limit, a redemption premium, an incomplete copy of an agreement that carries money.
+- low: a term that most contracts of this type carry in the same form, such as generic events \
+of default, a lender's remedies after default, notices, amendment and counterpart clauses, \
+unless the deal triggers it.
+
 Each line of the contract starts with its number, as L<n>: . For each term give:
 - line: the number of the line where the term's decisive words stand
-- end_line: the number of the last line of those words, the same line or a later one
-- tier: high, medium or low, by what the term can cost a buyer
+- end_line: the number of the last line of those words, the same line or a later one; cover \
+the sentence that carries the term, not the whole section
+- tier: high, medium or low, as defined above
 - amount: the money figure as the contract writes it, or null
 - kind: one of change of control, debt, securities, default, termination or assignment, \
 consent, indemnity, compensation, related party, incomplete copy
