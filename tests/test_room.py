@@ -24,7 +24,7 @@ REAL = [
                  id="sealed-170"),
 ]
 
-HAIKU = "anthropic/claude-haiku-5-5"
+HAIKU = "claude-code/claude-haiku-5-5"
 BAD_SENTENCE = "The buyer must pay 987654321 dollars at closing."
 
 
@@ -257,7 +257,7 @@ def test_mediums_by_amount_then_document_order_lows_and_open_items(tmp_path):
     assert record["placed"]["lesser"] == [room.item_id("a.txt", 3), room.item_id("b.txt", 0)]
     assert record["placed"]["open"] == [room.item_id("a.txt", 4), room.item_id("a.txt", 5)]
     open_items = section_text(report, HEADINGS[4])
-    assert "Schedule A is missing." in open_items and "A term past the end." in open_items
+    assert "Schedule A is missing [a.txt | a.txt#l9]." in open_items and "A term past the end." in open_items
     unanchored_line = next(line for line in open_items.splitlines() if "A term past the end." in line)
     assert not citations(unanchored_line) and "no line" in unanchored_line
 
@@ -323,7 +323,7 @@ def test_from_notes_without_yes_sends_nothing(tmp_path, capsys):
     room_dir = text_room(tmp_path)
     notes_dir = write_notes(tmp_path, [note("a.txt", {"line": 1})])
     gateway = FakeGateway()
-    code = room.main([str(room_dir), str(tmp_path / "run"), "--from-notes", str(notes_dir)],
+    code = room.main([str(room_dir), str(tmp_path / "run"), "--from-notes", str(notes_dir), "--model", HAIKU],
                      gateway=gateway, ledger=write_ledger(tmp_path / "LEDGER.md"))
     assert code == 0 and gateway.calls == []
     assert "estimate:" in capsys.readouterr().out
