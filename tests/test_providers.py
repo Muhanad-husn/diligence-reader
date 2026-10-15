@@ -683,3 +683,17 @@ def test_only_an_anthropic_model_may_be_sent_as_a_batch():
         with pytest.raises(ValueError, match="batch"):
             gateway_with(client, bedrock).complete(model, MESSAGES, max_tokens=100, batch=True)
     assert not client.calls and not client.batches_made and not bedrock.calls
+
+
+@pytest.mark.parametrize(
+    "model, default",
+    [(BEDROCK_SONNET, "medium"), (BEDROCK_HAIKU_55, "low"), (SONNET, "medium"), (HAIKU_55, "low")],
+)
+def test_an_effort_given_to_complete_overrides_the_family_effort_on_a_direct_route(model, default):
+    anthropic, bedrock = FakeAnthropic(), FakeBedrock()
+    gateway = gateway_with(anthropic, bedrock)
+    gateway.complete(model, MESSAGES, max_tokens=700, effort="high")
+    gateway.complete(model, MESSAGES, max_tokens=700)
+    first, second = anthropic.calls + bedrock.calls
+    assert first["output_config"] == {"effort": "high"}
+    assert second["output_config"] == {"effort": default}
