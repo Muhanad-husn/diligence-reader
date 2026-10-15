@@ -155,6 +155,8 @@ def test_a_document_under_the_line_is_never_split():
 def test_a_document_over_the_line_is_split_at_section_boundaries_into_the_fewest_parts():
     lines = big_document(60, 40, 300)  # about 185,000 tokens
     whole = risknotes.prompt_tokens("a.txt", lines, 1, len(lines))
+    assert whole == estimate_tokens(risknotes.SYSTEM) + estimate_tokens(
+        risknotes.user_message("a.txt", lines, 1, len(lines)))
     assert whole > risknotes.PROMPT_LIMIT
     found = risknotes.parts("a.txt", lines)
     assert len(found) == -(-whole // risknotes.PROMPT_LIMIT) == 2
