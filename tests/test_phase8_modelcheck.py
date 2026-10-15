@@ -50,8 +50,8 @@ def test_every_task_module_with_a_default_model_is_checked():
     assert found["rlm.notes"] == notes.DEFAULT_MODEL
     assert found["rlm.write"] == write.DEFAULT_MODEL
     # coverage's Sonnet is priced at the listed rate when it runs, and risknotes' Haiku runs on the
-    # direct Anthropic route of the private checkout, so PRICES carries neither and neither is checked
-    unlisted = {"rlm.coverage", "rlm.risknotes"}
+    # direct Anthropic route of the private checkout, as does room's, so PRICES carries none of them and none is checked
+    unlisted = {"rlm.coverage", "rlm.risknotes", "rlm.room"}
     assert all(model in PRICES for module, model in found.items() if module not in unlisted)
     assert all(found[module] not in PRICES for module in unlisted)
 
