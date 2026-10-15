@@ -5,6 +5,7 @@ document is read from the sealed room and never written.
 """
 
 import json
+import math
 import re
 from pathlib import Path
 
@@ -23,19 +24,38 @@ HAIKU_CODE = "claude-code/claude-haiku-5-5"
 
 
 class FakeGateway:
-    """Answers each call with the next of answers: a text, or an exception to raise."""
+    """Answers each call with the next of answers: a text, a Completion, or an exception to
+    raise. counter, when given, is the route's free count of a prompt: counter(system, messages);
+    without it the route has no counter and count_tokens answers None."""
 
-    def __init__(self, answers):
+    def __init__(self, answers, counter=None):
         self.answers = list(answers)
         self.calls: list[dict] = []
+        self.counter = counter
+        self.counted: list[int] = []
 
-    def complete(self, model, messages, max_tokens, json=True, effort=None):
+    def count_tokens(self, model, system, messages):
+        if self.counter is None:
+            return None
+        found = self.counter(system, messages)
+        self.counted.append(found)
+        return found
+
+    def complete(self, model, messages, max_tokens, json=True, effort=None, redraw=True):
         self.calls.append({"model": model, "messages": [dict(m) for m in messages],
-                           "max_tokens": max_tokens, "effort": effort})
+                           "max_tokens": max_tokens, "effort": effort, "redraw": redraw})
         answer = self.answers.pop(0) if self.answers else '{"what": "x", "items": []}'
         if isinstance(answer, BaseException):
             raise answer
+        if isinstance(answer, Completion):
+            return answer
         return Completion(text=answer, tokens_in=1000, tokens_out=100, seconds=0.5, model=model)
+
+
+def real_count(factor):
+    """A counter that finds a prompt at factor times its characters over four."""
+    return lambda system, messages: int(
+        (len(system) + sum(len(m["content"]) for m in messages)) / 4 * factor)
 
 
 def item(line, end_line=None, finding="The lender may accelerate on a change of control.", **extra):
@@ -81,7 +101,8 @@ def test_quote_and_anchor_are_built_from_the_documents_own_lines():
     note = risknotes.note_document("a.txt", lines, gateway, None, HAIKU_CODE, "high")
 
     assert len(gateway.calls) == 1
-    assert gateway.calls[0]["max_tokens"] == risknotes.MAX_TOKENS >= 32000
+    assert gateway.calls[0]["max_tokens"] == risknotes.MAX_TOKENS >= 64000
+    assert gateway.calls[0]["redraw"] is False
     user = gateway.calls[0]["messages"][-1]["content"]
     assert "L3: Section 3." in user and "L10: Section 10." in user
     [found] = note["items"]
@@ -171,11 +192,132 @@ def test_a_document_over_the_line_is_split_at_section_boundaries_into_the_fewest
 def test_each_part_is_its_own_call_with_the_documents_own_line_numbers():
     lines = big_document(60, 40, 300)
     found = risknotes.parts("a.txt", lines)
-    gateway = FakeGateway([answer(item(5)), answer(item(found[1][0] + 2))])
+    gateway = FakeGateway([answer(item(5)), answer(item(found[1][0] + 2))], counter=real_count(1.0))
     note = risknotes.note_document("a.txt", lines, gateway, None, HAIKU_CODE, "high")
     assert len(gateway.calls) == 2
     assert f"L{found[1][0]}: " in gateway.calls[1]["messages"][-1]["content"]
     assert [i["anchor"] for i in note["items"]] == ["a.txt#l5", f"a.txt#l{found[1][0] + 2}"]
+
+
+def test_the_factors_are_the_measured_ones():
+    assert 1.4 <= risknotes.INPUT_FACTOR <= 1.7
+    assert 0.25 <= risknotes.OUTPUT_FACTOR <= 0.4
+    assert risknotes.MAX_TOKENS >= 64000
+
+
+def test_a_66k_estimated_document_the_endpoint_counts_at_106k_is_split_on_the_real_count():
+    lines = big_document(30, 40, 205)
+    estimated = risknotes.prompt_tokens("a.txt", lines, 1, len(lines))
+    assert 65_000 <= estimated <= 67_000
+    # With no counter the measured factor scales the estimate; the same document is not split.
+    assert len(risknotes.plan_parts("a.txt", lines, FakeGateway([]), HAIKU_CODE)) == 1
+    # The endpoint counts it at 106K, past the 100,000-token step: split, and each part counted.
+    gateway = FakeGateway([], counter=real_count(106_342 / 65_966))
+    found = risknotes.plan_parts("a.txt", lines, gateway, HAIKU_CODE)
+    assert len(found) == 2
+    assert found[0][0] == 1 and found[-1][1] == len(lines)
+    assert all(tokens < risknotes.PROMPT_LIMIT for _, _, tokens in found)
+    assert [tokens for _, _, tokens in found] == gateway.counted[-2:]
+    for (_, last, _), (first, _, _) in zip(found, found[1:]):
+        assert first == last + 1 and lines[first - 2] == ""
+
+
+def test_a_document_the_endpoint_counts_under_the_step_is_one_part_and_one_count():
+    lines = big_document(30, 40, 205)
+    gateway = FakeGateway([], counter=real_count(1.2))
+    assert risknotes.plan_parts("a.txt", lines, gateway, HAIKU_CODE) == [(1, len(lines), gateway.counted[0])]
+    assert len(gateway.counted) == 1
+
+
+def test_a_part_the_endpoint_counts_over_the_step_is_cut_again():
+    lines = big_document(60, 40, 300)
+    found = risknotes.plan_parts("a.txt", lines, FakeGateway([], counter=real_count(1.9)), HAIKU_CODE)
+    assert len(found) >= 3
+    assert all(tokens < risknotes.PROMPT_LIMIT for _, _, tokens in found)
+
+
+def test_without_a_counter_the_estimate_uses_both_measured_factors():
+    lines = big_document(2, 4, 100)
+    gateway = FakeGateway([])
+    [(first, last, tokens)] = risknotes.plan_parts("a.txt", lines, gateway, HAIKU_CODE)
+    raw = risknotes.prompt_tokens("a.txt", lines, 1, len(lines))
+    assert tokens == math.ceil(raw * risknotes.INPUT_FACTOR) > raw
+    tokens_in, tokens_out, calls = risknotes.totals([[(first, last, tokens)]])
+    assert (tokens_in, calls) == (tokens, 1)
+    assert tokens_out == round(tokens * risknotes.OUTPUT_FACTOR)
+
+
+def test_with_a_counter_the_printed_estimate_is_the_count(tmp_path, capsys):
+    room = small_room(tmp_path)
+    gateway = FakeGateway([AssertionError("nothing may be sent")], counter=lambda system, messages: 5000)
+    code = risknotes.main([str(room), str(tmp_path / "out"), "--docs", "a.txt", "b.txt", "--model", HAIKU_CODE],
+                          gateway=gateway, ledger=write_ledger(tmp_path / "LEDGER.md"))
+    assert code == 0 and gateway.calls == []
+    assert "10000 tokens in" in capsys.readouterr().out
+    assert len(gateway.counted) == 2
+
+
+def test_a_cut_off_reply_is_one_draw_never_redrawn_and_its_draws_are_recorded():
+    lines = lines_of(10)
+    gateway = FakeGateway([NoReply("cut", tokens_in=5000, tokens_out=64000, cut_off=True, draws=1)])
+    note = risknotes.note_document("a.txt", lines, gateway, None, HAIKU_CODE, "high")
+    assert len(gateway.calls) == 1 and gateway.calls[0]["redraw"] is False
+    assert "cut off" in note["error"]
+    assert note["usage"]["draws"] == 1 and note["usage"]["calls"] == 1
+
+
+def test_draws_are_summed_in_the_usage_and_the_summary(tmp_path):
+    lines = lines_of(10)
+    done = Completion(text=answer(item(2)), tokens_in=3000, tokens_out=200, seconds=1.0,
+                      model=HAIKU_CODE, draws=2)
+    note = risknotes.note_document("a.txt", lines, FakeGateway([done]), None, HAIKU_CODE, "high")
+    assert note["usage"]["draws"] == 2 and note["usage"]["calls"] == 1
+    room = small_room(tmp_path)
+    summary = risknotes.run(room, tmp_path / "out", ["a.txt", "b.txt"],
+                            FakeGateway([answer(item(2)), answer(item(3))]),
+                            write_ledger(tmp_path / "LEDGER.md"), 9, HAIKU_CODE, "high", workers=1)
+    assert summary["draws"] == 2
+
+
+def test_the_prompt_names_the_incomplete_copy_and_the_debt_and_securities_categories():
+    system = risknotes.SYSTEM.lower()
+    for word in ("unsigned", "blank", "draft", "schedule", "exhibit", "definition", "not in the room",
+                 "lien", "collateral", "sweep", "borrowing limit", "borrowing base", "covenant",
+                 "ratio", "redemption", "call price", "premium", "regulatory approval",
+                 "transfer restriction", "who may hold", "prior agreement"):
+        assert word in system, word
+    assert "incomplete copy" in system and "securities" in system
+    assert "not importance" in system or "not judging importance" in system
+
+
+# ---------------------------------------------------------------- the gateway
+
+
+def test_the_public_gateway_has_no_counter_for_open_router_or_claude_code():
+    gateway = Gateway(api_key="k", claude_code=ClaudeCode(runner=FakeRunner(lambda a, s: cli_reply("{}")), pause=0.0))
+    messages = [{"role": "user", "content": "u"}]
+    assert gateway.count_tokens("z-ai/glm-5.3-flash", "s", messages) is None
+    assert gateway.count_tokens(HAIKU_CODE, "s", messages) is None
+
+
+def test_open_router_with_redraw_off_is_one_draw_and_a_cut_off_raises_with_its_draws():
+    cut = reply("part", tokens_out=900)
+    cut["choices"][0]["finish_reason"] = "length"
+    transport = FakeTransport([cut, reply('{"a": 1}')])
+    gateway = Gateway(api_key="k", transport=transport)
+    with pytest.raises(NoReply) as caught:
+        gateway.complete("z-ai/glm-5.3-flash", [{"role": "user", "content": "u"}], max_tokens=100, redraw=False)
+    assert len(transport.requests) == 1
+    assert caught.value.draws == 1 and caught.value.cut_off is True
+
+
+def test_open_router_by_default_draws_twice_and_a_completion_records_its_draws():
+    cut = reply("part", tokens_out=900)
+    cut["choices"][0]["finish_reason"] = "length"
+    transport = FakeTransport([cut, reply('{"a": 1}')])
+    gateway = Gateway(api_key="k", transport=transport)
+    done = gateway.complete("z-ai/glm-5.3-flash", [{"role": "user", "content": "u"}], max_tokens=100)
+    assert done.draws == 2 and len(transport.requests) == 2
 
 
 # ---------------------------------------------------------------- the command and money
