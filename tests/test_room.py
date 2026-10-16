@@ -14,7 +14,7 @@ from rlm import room
 from rlm.gateway import Completion, NoReply
 from rlm.ingest import read_document
 from rlm.sections import to_record
-from rlm.verify import check_citations, narrative_blocks
+from rlm.verify import check_certainty, check_citations, check_numbers, narrative_blocks
 from rlm.write import HEADINGS, body_lines, citations, is_cited, split_sentences
 from test_phase8_command import write_ledger
 
@@ -149,6 +149,16 @@ def test_the_sections_follow_the_report_format(notes_dir, room_dir, tmp_path):
     report, _, _ = build_from_notes(notes_dir, room_dir, tmp_path / "run")
     headings = [line[3:] for line in report.splitlines() if line.startswith("## ")]
     assert headings == list(HEADINGS)
+
+
+@pytest.mark.parametrize("notes_dir,room_dir", REAL)
+def test_every_number_and_certainty_word_is_in_the_cited_sections(notes_dir, room_dir, tmp_path):
+    skip_absent(notes_dir, room_dir)
+    report, record, _ = build_from_notes(notes_dir, room_dir, tmp_path / "run")
+    sections = room_sections(room_dir, [note["doc"] for note in room.load_notes(notes_dir)])
+    assert check_numbers(report, sections) == []
+    assert check_certainty(report, sections) == []
+    assert record["fixed_by_code"]["quoted"] >= 1
 
 
 @pytest.mark.parametrize("notes_dir,room_dir", REAL)
@@ -344,3 +354,24 @@ def test_an_item_whose_lines_run_through_two_sections_cites_both(tmp_path):
     report, _, _ = build_from_notes(notes_dir, room_dir, tmp_path / "run")
     line = section_text(report, HEADINGS[1]).strip()
     assert citations(line) == [("a.txt", "a.txt#l3"), ("a.txt", "a.txt#l5")]
+
+
+def test_a_finding_sentence_that_fails_a_check_gives_way_to_the_quote(tmp_path):
+    room_dir = text_room(tmp_path)
+    notes_dir = write_notes(tmp_path, [
+        note("a.txt",
+             {"line": 1, "finding": "Clause 1 binds the buyer. The buyer would owe $77,000 at closing."},
+             {"line": 3, "finding": "The company may pay on a change of control.", "tier": "low"},
+             {"line": 5}),
+    ])
+    report, record, _ = build_from_notes(notes_dir, room_dir, tmp_path / "run")
+    findings = section_text(report, HEADINGS[1])
+    lesser = section_text(report, HEADINGS[3])
+    assert "77,000" not in report and "may pay" not in report
+    assert "Clause 1 binds the buyer [a.txt | a.txt#l1]." in findings
+    assert '"Clause 1. The company shall pay' in findings
+    assert '"Clause 2. The company shall pay' in lesser
+    assert "Clause at line 5 binds the buyer [a.txt | a.txt#l5]." in findings
+    assert record["fixed_by_code"]["quoted"] == 2
+    sections = room_sections(room_dir, ["a.txt"])
+    assert check_numbers(report, sections) == [] and check_certainty(report, sections) == []
