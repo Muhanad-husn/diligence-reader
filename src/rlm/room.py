@@ -540,11 +540,14 @@ def failures(heading: str, text: str, items: list[dict], texts: dict[str, str]) 
 def recited(text: str, items: list[dict], top: list[dict], heading: str, texts: dict[str, str]) -> list[dict] | None:
     """The items a summary sentence rests on with the given items added whose sections carry
     what its own items lack, or None where no given item makes it pass. A model that names the
-    wrong item for a figure the room holds keeps its sentence; a figure no item holds does not."""
+    wrong item for a figure its document holds keeps its sentence; a figure no item of the
+    documents it named holds does not. Only those documents are searched: the same figure in
+    another contract is a coincidence, not the source."""
     items = list(items)
+    docs = {item["doc"] for item in items}
     left = failures(heading, text, items, texts)
     for item in top:
-        if item in items:
+        if item in items or item["doc"] not in docs:
             continue
         found = failures(heading, text, items + [item], texts)
         if found < left:
