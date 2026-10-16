@@ -279,19 +279,36 @@ def call(gateway, model: str, effort: str, system: str, user: str, usage, batch,
 
 
 def parse_json(text: str | None):
-    """The reply's JSON value, or None where it is not JSON."""
+    """The reply's JSON value, or None where it is not JSON. A reply of several objects is read
+    as one, every key kept and the first value of a repeated key winning."""
     if not text:
         return None
     try:
         return json.loads(text)
     except ValueError:
-        match = re.search(r"[\[{].*[\]}]", text, re.S)
-        if not match:
-            return None
+        pass
+    decoder = json.JSONDecoder()
+    values = []
+    at = 0
+    while True:
+        start = min((found for found in (text.find("{", at), text.find("[", at)) if found >= 0), default=-1)
+        if start < 0:
+            break
         try:
-            return json.loads(match.group(0))
+            value, at = decoder.raw_decode(text, start)
         except ValueError:
-            return None
+            at = start + 1
+            continue
+        values.append(value)
+    if not values:
+        return None
+    if not all(isinstance(value, dict) for value in values):
+        return values[0]
+    merged: dict = {}
+    for value in values:
+        for key, found in value.items():
+            merged.setdefault(key, found)
+    return merged
 
 
 def reply_order(text: str | None) -> list:
