@@ -40,6 +40,7 @@ estimate for every call is printed first, and without --yes nothing is sent.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -238,8 +239,19 @@ def rank_parts(numbered: list[tuple[int, dict]], gateway, model: str) -> list[tu
     raise ValueError("the rank prompt could not be cut under the price step")
 
 
-def call(gateway, model: str, effort: str, system: str, user: str, usage, batch) -> str | None:
-    """One call with redraw off; its usage is booked. None where no reply came back."""
+def call(gateway, model: str, effort: str, system: str, user: str, usage, batch,
+         replies: Path | None = None) -> str | None:
+    """One call with redraw off; its usage is booked. None where no reply came back.
+
+    Each reply is written under replies the moment it returns, keyed by the whole prompt, and a
+    prompt already answered there is read back with no call: a run that dies after it has paid
+    keeps what it paid for."""
+    saved = None
+    if replies is not None:
+        key = hashlib.sha256(json.dumps([model, effort, system, user]).encode("utf-8")).hexdigest()
+        saved = replies / f"{key[:32]}.json"
+        if saved.is_file():
+            return json.loads(saved.read_text(encoding="utf-8"))["text"]
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     try:
         completion = gateway.complete(model, messages, max_tokens=risknotes.MAX_TOKENS, effort=effort,
@@ -249,6 +261,10 @@ def call(gateway, model: str, effort: str, system: str, user: str, usage, batch)
                              draws=exc.draws), batch)
         return None
     usage.add(completion, batch)
+    if saved is not None and completion.text:
+        saved.parent.mkdir(parents=True, exist_ok=True)
+        saved.write_text(json.dumps({"model": model, "effort": effort, "text": completion.text},
+                                    ensure_ascii=False), encoding="utf-8")
     return completion.text
 
 
@@ -315,7 +331,8 @@ def interleave(orders: list[list[int]]) -> list[int]:
     return found
 
 
-def rank(highs: list[dict], gateway, model: str, effort: str, usage, batch) -> tuple[list[dict], dict]:
+def rank(highs: list[dict], gateway, model: str, effort: str, usage, batch,
+         replies: Path | None = None) -> tuple[list[dict], dict]:
     """The high items in the model's order of materiality, with every left out item after the
     ranked ones by code, and the counts."""
     record = {"items": len(highs), "calls": 0, "parts": 0, "left_out": 0, "repeated": 0, "unknown": 0}
@@ -326,7 +343,7 @@ def rank(highs: list[dict], gateway, model: str, effort: str, usage, batch) -> t
     record["parts"] = len(parts)
     orders = []
     for part, _ in parts:
-        text = call(gateway, model, effort, RANK_SYSTEM, rank_user(part), usage, batch)
+        text = call(gateway, model, effort, RANK_SYSTEM, rank_user(part), usage, batch, replies)
         record["calls"] += 1
         order, counts = merge_order(reply_order(text), [number for number, _ in part])
         for key, value in counts.items():
@@ -466,14 +483,14 @@ def fallback(top: list[dict], want: int, heading: str, texts: dict[str, str], qu
 
 
 def summarise(top: list[dict], gateway, model: str, effort: str, usage, batch,
-              texts: dict[str, str], quoted: set) -> tuple[dict, dict]:
+              texts: dict[str, str], quoted: set, replies: Path | None = None) -> tuple[dict, dict]:
     """The executive summary and the most material issue as lines, and the counts."""
     record = {"calls": 0, "items_given": len(top), "replaced": 0, "fallback": False,
               "recommendation": False, "calculation": "none"}
     sections = {"summary": [], "material": [], "recommendation": None, "calculation": None}
     if not top:
         return sections, record
-    text = call(gateway, model, effort, SUMMARY_SYSTEM, summary_user(top), usage, batch)
+    text = call(gateway, model, effort, SUMMARY_SYSTEM, summary_user(top), usage, batch, replies)
     record["calls"] = 1
     data = parse_json(text)
     if not isinstance(data, dict):
@@ -610,12 +627,13 @@ def build(notes_dir: Path, room_dir: Path, run_dir: Path, gateway, batch, model:
     notes = load_notes(notes_dir)
     items, groups, texts = prepare(notes, room_dir)
     usage = risknotes.Usage()
-    ranked, rank_record = rank(groups["high"], gateway, model, rank_effort, usage, batch)
+    ranked, rank_record = rank(groups["high"], gateway, model, rank_effort, usage, batch, run_dir / "replies")
     placed = {FINDINGS: ranked + order_mediums(groups["medium"]), LESSER: groups[LESSER], OPEN: groups[OPEN]}
     pool = placed[FINDINGS] + placed[LESSER] + [item for item in placed[OPEN] if item.get("anchor")]
     top, _ = summary_top(pool, len(ranked), gateway, model)
     quoted: set = set()
-    summary, summary_record = summarise(top, gateway, model, summary_effort, usage, batch, texts, quoted)
+    summary, summary_record = summarise(top, gateway, model, summary_effort, usage, batch, texts, quoted,
+                                        run_dir / "replies")
     report = assemble(placed, summary, texts, quoted)
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "report.md").write_text(report, encoding="utf-8")
