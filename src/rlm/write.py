@@ -712,6 +712,10 @@ EVIDENCE_HEADING = "Evidence"
 # sits after the open items and before the schedule.
 LEFT_OUT_HEADING = "Left out"
 
+# The heading of a code written table that counts a room's items by kind and section. Its
+# numbers are counts of the items, not words of the documents, so no check reads it as prose.
+BREAKDOWN_HEADING = "Breakdown"
+
 # The sections of a document's own evidence, in the order the schedule writes them.
 EVIDENCE_SECTIONS = ("Timeline", "Names", "Figures", "Models blind to it")
 

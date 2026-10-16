@@ -71,6 +71,7 @@ from rlm.write import (
     EVIDENCE_HEADING,
     HEADINGS,
     LEFT_OUT_HEADING,
+    BREAKDOWN_HEADING,
     _CITATION,
     body_lines,
     citations,
@@ -201,7 +202,7 @@ def narrative_blocks(report: str) -> list[tuple[str, str]]:
             lines.append(line)
     if heading is not None:
         blocks.append((heading, "\n".join(lines)))
-    return [(name, text) for name, text in blocks if name not in (EVIDENCE_HEADING, LEFT_OUT_HEADING)]
+    return [(name, text) for name, text in blocks if name not in (EVIDENCE_HEADING, LEFT_OUT_HEADING, BREAKDOWN_HEADING)]
 
 
 def strip_citations(text: str) -> str:
