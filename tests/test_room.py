@@ -384,3 +384,28 @@ def test_a_line_of_many_citations_and_more_words_is_read_at_once():
     assert trailing_citations(f"Text {run} and more words") == []
     assert len(trailing_citations(f"Text {run}.")) == 40
     assert trailing_citations("Text [a.txt#l5] and [b.txt | b.txt#l9] .") == [("b.txt", "b.txt#l9")]
+
+
+@pytest.mark.parametrize("notes_dir,room_dir", REAL)
+def test_a_paid_reply_is_on_disk_at_once_and_a_rerun_does_not_pay_for_it_again(notes_dir, room_dir, tmp_path):
+    # A run that dies after its calls keeps every reply it paid for; the rerun reads them back
+    # and builds the same report without a call.
+    run_dir = tmp_path / "run"
+    report, _, first = build_from_notes(notes_dir, room_dir, run_dir)
+    assert first.calls
+    assert len(list((run_dir / "replies").glob("*.json"))) == len(first.calls)
+    (run_dir / "report.md").unlink()
+    (run_dir / "room.json").unlink()
+    again, record, second = build_from_notes(notes_dir, room_dir, run_dir)
+    assert second.calls == []
+    assert again == report
+    assert record["usage"]["calls"] == 0
+
+
+@pytest.mark.parametrize("notes_dir,room_dir", REAL)
+def test_a_call_with_no_reply_is_not_saved_and_is_asked_again(notes_dir, room_dir, tmp_path):
+    run_dir = tmp_path / "run"
+    build_from_notes(notes_dir, room_dir, run_dir, FakeGateway(fail={"summary"}))
+    second = FakeGateway()
+    build_from_notes(notes_dir, room_dir, run_dir, second)
+    assert [room.RANK_SYSTEM == call["messages"][0]["content"] for call in second.calls] == [False]
