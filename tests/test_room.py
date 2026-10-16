@@ -14,7 +14,7 @@ from rlm import room
 from rlm.gateway import Completion, NoReply
 from rlm.ingest import read_document
 from rlm.sections import to_record
-from rlm.verify import check_certainty, check_citations, check_numbers, narrative_blocks
+from rlm.verify import check_certainty, check_citations, check_numbers, narrative_blocks, trailing_citations
 from rlm.write import HEADINGS, body_lines, citations, is_cited, split_sentences
 from test_phase8_command import write_ledger
 
@@ -375,3 +375,12 @@ def test_a_finding_sentence_that_fails_a_check_gives_way_to_the_quote(tmp_path):
     assert record["fixed_by_code"]["quoted"] == 2
     sections = room_sections(room_dir, ["a.txt"])
     assert check_numbers(report, sections) == [] and check_certainty(report, sections) == []
+
+
+def test_a_line_of_many_citations_and_more_words_is_read_at_once():
+    # A placed line may carry a run of citations in the middle and words after it. The reader
+    # of the citations at the end must not try every way to split that run.
+    run = " ".join(["[ a.txt | a.txt#l5 ]"] * 40)
+    assert trailing_citations(f"Text {run} and more words") == []
+    assert len(trailing_citations(f"Text {run}.")) == 40
+    assert trailing_citations("Text [a.txt#l5] and [b.txt | b.txt#l9] .") == [("b.txt", "b.txt#l9")]
