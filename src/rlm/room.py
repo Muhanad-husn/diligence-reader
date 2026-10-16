@@ -506,9 +506,10 @@ def placed_line(item: dict, heading: str, texts: dict[str, str], quoted: set) ->
 def summary_sentences(entries, top: list[dict], heading: str, want: int, texts: dict[str, str],
                       record: dict, quoted: set) -> list[str]:
     """Up to want sentences of one summary section, each cited by code from its item numbers;
-    one that fails the number check, or names no item, is replaced by the finding of its first
-    item, or of the top item at its place where it names none."""
+    one that fails the number check, or names no item, is replaced by the finding of the first of
+    its items, then of the top items, that passes whole and is not cited in the section yet."""
     found = []
+    used: set[str] = set()
     entries = [entry for entry in entries if isinstance(entry, dict) and clean(entry.get("text"))] \
         if isinstance(entries, list) else []
     for place, entry in enumerate(entries[:want]):
@@ -519,16 +520,32 @@ def summary_sentences(entries, top: list[dict], heading: str, want: int, texts: 
             line = cited(entry["text"], items)
             if passes(heading, line, items, texts):
                 found.append(line)
+                used.update(item["id"] for item in items)
                 continue
             more = recited(entry["text"], items, top, heading, texts)
             if more:
                 found.append(cited(entry["text"], more))
+                used.update(item["id"] for item in more)
                 record["recited"] += 1
                 continue
-        first = items[0] if items else top[min(place, len(top) - 1)]
-        found.append(placed_line(first, heading, texts, quoted))
         record["replaced"] += 1
+        given = items or top[min(place, len(top) - 1):]
+        stand = standin(given + top, used, heading, texts)
+        if stand:
+            found.append(cited(finding_text(stand), [stand]))
+            used.add(stand["id"])
     return found
+
+
+def standin(items: list[dict], used: set[str], heading: str, texts: dict[str, str]) -> dict | None:
+    """The first item not cited in the section yet whose finding passes both checks whole. A
+    clause quote stands in for a finding in the lists; in the summary it says nothing a reader
+    can act on, so a sentence with no such item is left out."""
+    for item in items:
+        if item["id"] not in used and item.get("cites") and \
+                passes(heading, cited(finding_text(item), [item]), [item], texts):
+            return item
+    return None
 
 
 def failures(heading: str, text: str, items: list[dict], texts: dict[str, str]) -> int:
@@ -558,7 +575,17 @@ def recited(text: str, items: list[dict], top: list[dict], heading: str, texts: 
 
 
 def fallback(top: list[dict], want: int, heading: str, texts: dict[str, str], quoted: set) -> list[str]:
-    return [placed_line(item, heading, texts, quoted) for item in top[:want]]
+    """A section the model gave nothing usable for: the findings of the top items that pass
+    whole, or the top items' placed lines where none does, so the section is never empty."""
+    used: set[str] = set()
+    found = []
+    while len(found) < want:
+        stand = standin(top, used, heading, texts)
+        if not stand:
+            break
+        found.append(cited(finding_text(stand), [stand]))
+        used.add(stand["id"])
+    return found or [placed_line(item, heading, texts, quoted) for item in top[:want]]
 
 
 def summarise(top: list[dict], gateway, model: str, effort: str, usage, batch,

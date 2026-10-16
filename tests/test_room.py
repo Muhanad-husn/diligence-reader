@@ -526,3 +526,18 @@ def test_a_summary_figure_is_not_cited_to_a_document_the_sentence_did_not_name(t
     assert "3,000 on a change of control [" not in section_text(report, HEADINGS[0])
     assert record["fixed_by_code"]["summary_recited"] == 0
     assert record["fixed_by_code"]["summary_replaced"] == 1
+
+
+def test_a_failed_summary_sentence_gives_way_to_a_finding_that_passes_not_a_quote(tmp_path):
+    # The sentence's own item has a finding that fails a check too, so its stand-in is the next
+    # given item whose finding passes whole. A clause quote in the summary is not a summary.
+    room_dir = text_room(tmp_path)
+    notes_dir = write_notes(tmp_path, [note("a.txt",
+                                            {"line": 1, "finding": "The buyer would owe $77,000 at closing."},
+                                            {"line": 5, "finding": "This clause binds the buyer."})])
+    gateway = CitingGateway(["The buyer pays $7,777 on a change of control."])
+    report, record, _ = build_from_notes(notes_dir, room_dir, tmp_path / "run", gateway)
+    summary = section_text(report, HEADINGS[0])
+    assert "This clause binds the buyer [a.txt | a.txt#l5]." in summary
+    assert "The document reads" not in summary and "7,777" not in summary
+    assert record["fixed_by_code"]["summary_replaced"] == 1
