@@ -54,7 +54,8 @@ from rlm.gateway import PHASE_CAPS, CapExceeded, Completion, Gateway, Ledger, No
 from rlm.ingest import read_document
 from rlm.sections import to_record
 from rlm.verify import check_certainty, check_numbers, strip_citations
-from rlm.write import CALCULATION, EVIDENCE_HEADING, HEADINGS, LEFT_OUT_HEADING, RECOMMENDATION, split_sentences
+from rlm.write import (BREAKDOWN_HEADING, CALCULATION, EVIDENCE_HEADING, HEADINGS, LEFT_OUT_HEADING, RECOMMENDATION,
+                       split_sentences)
 
 DEFAULT_MODEL = risknotes.DEFAULT_MODEL
 PHASE = risknotes.PHASE
@@ -83,7 +84,15 @@ RANK_TOKENS_PER_DOC = 700
 RANK_OUTPUT_TOKENS = 8_000
 SUMMARY_OUTPUT_TOKENS = 16_000
 
-FINDINGS, LESSER, OPEN = "findings", "lesser", "open"
+FINDINGS, MEDIUM, LESSER, OPEN = "findings", "medium", "lesser", "open"
+
+# The report carries the ranked highs; the appendix carries the mediums under this heading, then
+# the lesser issues and the open items.
+MEDIUM_HEADING = "Medium issues"
+
+# The model's sentences on what each kind of item means for the deal, read against the
+# breakdown table.
+THEMES_HEADING = "Themes across the room"
 INCOMPLETE = "incomplete copy"
 
 RANK_SYSTEM = """You advise a buyer acquiring the company whose data room this is. Below are the high-tier terms a reader found in the room's contracts, numbered, each under the document it comes from.
@@ -98,13 +107,14 @@ SUMMARY_SYSTEM = """You advise a buyer acquiring the company whose data room thi
 Write:
 - executive_summary: four sentences a deal lead reads first, on what the buyer pays, loses or must settle because of the acquisition.
 - most_material: three sentences quantifying the most material issue.
+- themes: one sentence for each of the four to six kinds in the breakdown that matter most to the buyer, saying what that kind of term means for the deal across the room. The table gives the counts; write no counts.
 - recommendation: one line, a deal action with one dollar figure.
 - calculation: one line `(<low> + <high>) / 2 = <mid>, rounded to <n>, range <low> to <high>`, using only amounts the items carry, or an empty string where the items carry no range.
 
 Each sentence is {"text": "...", "items": [numbers of the items it rests on]}. Use only figures the cited items' words carry. Write no citations, anchors or document names in brackets; the reader adds the citations from the item numbers.
 
 Answer with one JSON object and nothing else:
-{"executive_summary": [{"text": "...", "items": [1]}], "most_material": [{"text": "...", "items": [1, 2]}], "recommendation": "...", "calculation": "..."}"""
+{"executive_summary": [{"text": "...", "items": [1]}], "most_material": [{"text": "...", "items": [1, 2]}], "themes": [{"text": "...", "items": [3, 7]}], "recommendation": "...", "calculation": "..."}"""
 
 _LINE_ANCHOR = re.compile(r"#l(\d+)$")
 _BRACKETS = str.maketrans("[]", "()")
@@ -355,36 +365,57 @@ def rank(highs: list[dict], gateway, model: str, effort: str, usage, batch,
 # ---------------------------------------------------------------- the summary
 
 
-def summary_user(top: list[dict]) -> str:
-    """The summary prompt's user turn: the documents' whats, then the numbered items with
-    their words."""
+def kind_of(item: dict) -> str:
+    return clean(item.get("kind")).lower() or "unnamed"
+
+
+def breakdown(groups: dict[str, list[dict]]) -> str:
+    """The room's items counted by kind and by the section that holds them, largest kind first,
+    with a row for all of them."""
+    columns = ("high", "medium", LESSER, OPEN)
+    counts: dict[str, list[int]] = {}
+    for place, group in enumerate(columns):
+        for item in groups[group]:
+            counts.setdefault(kind_of(item), [0] * len(columns))[place] += 1
+    rows = sorted(counts.items(), key=lambda row: (-sum(row[1]), row[0]))
+    totals = [sum(found[place] for _, found in rows) for place in range(len(columns))]
+    lines = ["| Kind | Findings | Medium | Lesser | Open | Total |",
+             "| --- | ---: | ---: | ---: | ---: | ---: |"]
+    for kind, found in rows + [("All", totals)]:
+        lines.append(f"| {kind} | " + " | ".join(str(n) for n in found) + f" | {sum(found)} |")
+    return "\n".join(lines)
+
+
+def summary_user(top: list[dict], table: str = "") -> str:
+    """The summary prompt's user turn: the room's breakdown, the documents' whats, then the
+    numbered items with their words."""
     docs: dict[str, str] = {}
     for item in top:
         docs.setdefault(item["doc"], flat(item.get("what") or "no description"))
-    lines = ["Documents:"] + [f"- {doc}: {what}" for doc, what in docs.items()] + ["", "Items:"]
+    lines = (["Breakdown of every item in the room:", table, ""] if table else []) + ["Documents:"] + [f"- {doc}: {what}" for doc, what in docs.items()] + ["", "Items:"]
     for number, item in enumerate(top, start=1):
         lines.append(item_line(number, item) + f" in {item['doc']}")
         lines.append(f'   Words: "{flat(item.get("quote") or "")}"')
     return "\n".join(lines)
 
 
-def summary_top(pool: list[dict], highs: int, gateway, model: str) -> tuple[list[dict], int]:
+def summary_top(pool: list[dict], highs: int, gateway, model: str, table: str = "") -> tuple[list[dict], int]:
     """The top items the summary is given and its counted prompt: the first SUMMARY_MIN or all
     the highs, whichever is more, and more while the estimate stays under SUMMARY_BUDGET; cut
     back while the count is at PROMPT_LIMIT."""
     budget = min(SUMMARY_BUDGET, PROMPT_LIMIT)
     least = min(len(pool), max(SUMMARY_MIN, highs))
-    size = estimate_tokens(SUMMARY_SYSTEM) + estimate_tokens(summary_user(pool[:least]))
+    size = estimate_tokens(SUMMARY_SYSTEM) + estimate_tokens(summary_user(pool[:least], table))
     count = least
     while count < len(pool):
         size += estimate_tokens(summary_user(pool[count:count + 1])) + 1
         if size * risknotes.INPUT_FACTOR >= budget:
             break
         count += 1
-    tokens = prompt_count(gateway, model, SUMMARY_SYSTEM, summary_user(pool[:count]))
+    tokens = prompt_count(gateway, model, SUMMARY_SYSTEM, summary_user(pool[:count], table))
     while tokens >= PROMPT_LIMIT and count > 1:
         count = max(1, int(count * 0.9))
-        tokens = prompt_count(gateway, model, SUMMARY_SYSTEM, summary_user(pool[:count]))
+        tokens = prompt_count(gateway, model, SUMMARY_SYSTEM, summary_user(pool[:count], table))
     return pool[:count], tokens
 
 
@@ -483,14 +514,15 @@ def fallback(top: list[dict], want: int, heading: str, texts: dict[str, str], qu
 
 
 def summarise(top: list[dict], gateway, model: str, effort: str, usage, batch,
-              texts: dict[str, str], quoted: set, replies: Path | None = None) -> tuple[dict, dict]:
+              texts: dict[str, str], quoted: set, replies: Path | None = None,
+              table: str = "") -> tuple[dict, dict]:
     """The executive summary and the most material issue as lines, and the counts."""
     record = {"calls": 0, "items_given": len(top), "replaced": 0, "fallback": False,
               "recommendation": False, "calculation": "none"}
-    sections = {"summary": [], "material": [], "recommendation": None, "calculation": None}
+    sections = {"summary": [], "material": [], "themes": [], "recommendation": None, "calculation": None}
     if not top:
         return sections, record
-    text = call(gateway, model, effort, SUMMARY_SYSTEM, summary_user(top), usage, batch, replies)
+    text = call(gateway, model, effort, SUMMARY_SYSTEM, summary_user(top, table), usage, batch, replies)
     record["calls"] = 1
     data = parse_json(text)
     if not isinstance(data, dict):
@@ -501,6 +533,8 @@ def summarise(top: list[dict], gateway, model: str, effort: str, usage, batch,
         record["fallback"] = True
     sections["summary"] = summary or fallback(top, 4, HEADINGS[0], texts, quoted)
     sections["material"] = material or fallback(top, 1, HEADINGS[2], texts, quoted)
+    sections["themes"] = summary_sentences(data.get("themes"), top, THEMES_HEADING, 6, texts, record, quoted) \
+        or fallback(top, 3, THEMES_HEADING, texts, quoted)
     recommendation = clean(data.get("recommendation"))
     if recommendation:
         recommendation = re.sub(rf"^{RECOMMENDATION}\s*", "", recommendation)
@@ -583,16 +617,21 @@ def evidence(items: list[dict]) -> list[str]:
 APPENDIX = "appendix.md"
 
 
-def assemble(groups: dict[str, list[dict]], summary: dict, texts: dict[str, str], quoted: set) -> tuple[str, str]:
+def assemble(groups: dict[str, list[dict]], summary: dict, texts: dict[str, str], quoted: set,
+             table: str) -> tuple[str, str]:
     """The report and its appendix, every item one numbered line in one of them. The report
-    carries the summary, the findings and the most material issue, then names under Left out
-    what the appendix holds: the lesser issues and the open items, each file with the evidence
-    of its own items."""
+    carries the summary, the breakdown of every item, the themes, the ranked findings and the
+    most material issue, then names under Left out what the appendix holds: the medium issues,
+    the lesser issues and the open items. Each file carries the evidence of its own items."""
     parts = [f"## {HEADINGS[0]}", ""]
     if summary["recommendation"]:
         parts += [summary["recommendation"], ""]
     if summary["summary"]:
         parts += [" ".join(summary["summary"]), ""]
+    parts += [f"## {BREAKDOWN_HEADING}", "", table, ""]
+    parts += [f"## {THEMES_HEADING}", ""]
+    if summary["themes"]:
+        parts += [" ".join(summary["themes"]), ""]
     parts += [f"## {HEADINGS[1]}", ""]
     parts += numbered_lines([placed_line(item, HEADINGS[1], texts, quoted) for item in groups[FINDINGS]]) + [""]
     parts += [f"## {HEADINGS[2]}", ""]
@@ -601,13 +640,16 @@ def assemble(groups: dict[str, list[dict]], summary: dict, texts: dict[str, str]
     if summary["calculation"]:
         parts += [summary["calculation"], ""]
     parts += [f"## {LEFT_OUT_HEADING}", "",
-              f"{len(groups[LESSER])} lesser issues and {len(groups[OPEN])} open items are listed in {APPENDIX}.", ""]
+              f"{len(groups[MEDIUM])} medium issues, {len(groups[LESSER])} lesser issues and "
+              f"{len(groups[OPEN])} open items are listed in {APPENDIX}.", ""]
     parts += [f"## {EVIDENCE_HEADING}", ""] + evidence(groups[FINDINGS])
-    extra = [f"## {HEADINGS[3]}", ""]
+    extra = [f"## {MEDIUM_HEADING}", ""]
+    extra += numbered_lines([placed_line(item, MEDIUM_HEADING, texts, quoted) for item in groups[MEDIUM]]) + [""]
+    extra += [f"## {HEADINGS[3]}", ""]
     extra += numbered_lines([placed_line(item, HEADINGS[3], texts, quoted) for item in groups[LESSER]]) + [""]
     extra += [f"## {HEADINGS[4]}", ""]
     extra += numbered_lines([open_line(item, texts, quoted) for item in groups[OPEN]]) + [""]
-    extra += [f"## {EVIDENCE_HEADING}", ""] + evidence(groups[LESSER] + groups[OPEN])
+    extra += [f"## {EVIDENCE_HEADING}", ""] + evidence(groups[MEDIUM] + groups[LESSER] + groups[OPEN])
     return "\n".join(parts).rstrip("\n") + "\n", "\n".join(extra).rstrip("\n") + "\n"
 
 
@@ -637,13 +679,15 @@ def build(notes_dir: Path, room_dir: Path, run_dir: Path, gateway, batch, model:
     items, groups, texts = prepare(notes, room_dir)
     usage = risknotes.Usage()
     ranked, rank_record = rank(groups["high"], gateway, model, rank_effort, usage, batch, run_dir / "replies")
-    placed = {FINDINGS: ranked + order_mediums(groups["medium"]), LESSER: groups[LESSER], OPEN: groups[OPEN]}
-    pool = placed[FINDINGS] + placed[LESSER] + [item for item in placed[OPEN] if item.get("anchor")]
-    top, _ = summary_top(pool, len(ranked), gateway, model)
+    placed = {FINDINGS: ranked, MEDIUM: order_mediums(groups["medium"]), LESSER: groups[LESSER],
+              OPEN: groups[OPEN]}
+    pool = placed[FINDINGS] + placed[MEDIUM] + placed[LESSER] + [item for item in placed[OPEN] if item.get("anchor")]
+    table = breakdown(groups)
+    top, _ = summary_top(pool, len(ranked), gateway, model, table)
     quoted: set = set()
     summary, summary_record = summarise(top, gateway, model, summary_effort, usage, batch, texts, quoted,
-                                        run_dir / "replies")
-    report, extra = assemble(placed, summary, texts, quoted)
+                                        run_dir / "replies", table)
+    report, extra = assemble(placed, summary, texts, quoted, table)
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "report.md").write_text(report, encoding="utf-8")
     (run_dir / APPENDIX).write_text(extra, encoding="utf-8")
@@ -689,7 +733,7 @@ def calls_estimate(notes_dir: Path, room_dir: Path, gateway, model: str) -> tupl
     pool = highs + order_mediums(groups["medium"]) + groups[LESSER] + \
         [item for item in groups[OPEN] if item.get("anchor")]
     if pool:
-        _, tokens = summary_top(pool, len(highs), gateway, model)
+        _, tokens = summary_top(pool, len(highs), gateway, model, breakdown(groups))
         tokens_in += tokens
         tokens_out += SUMMARY_OUTPUT_TOKENS
         calls += 1

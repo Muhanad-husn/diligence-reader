@@ -15,7 +15,7 @@ from rlm.gateway import Completion, NoReply
 from rlm.ingest import read_document
 from rlm.sections import to_record
 from rlm.verify import check_certainty, check_citations, check_numbers, narrative_blocks, trailing_citations
-from rlm.write import HEADINGS, LEFT_OUT_HEADING, body_lines, citations, is_cited, split_sentences
+from rlm.write import BREAKDOWN_HEADING, HEADINGS, LEFT_OUT_HEADING, body_lines, citations, is_cited, split_sentences
 from test_phase8_command import write_ledger
 
 REAL = [
@@ -74,6 +74,8 @@ class FakeGateway:
             text = __import__("json").dumps({
                 "executive_summary": sentences,
                 "most_material": [{"text": "This term binds the buyer after closing.", "items": [first[0]]}],
+                "themes": [{"text": BAD_SENTENCE, "items": [first[0]]}]
+                + [{"text": "These terms bind the buyer after closing.", "items": first[1:3] or [first[0]]}],
                 "recommendation": "Hold back $1,000,000 at signing.",
                 "calculation": "",
             })
@@ -135,10 +137,11 @@ def test_every_item_is_placed_exactly_once(notes_dir, room_dir, tmp_path):
     report, record, _ = build_from_notes(notes_dir, room_dir, tmp_path / "run")
     extra = appendix(tmp_path / "run")
     items = all_items(notes_dir)
-    placed = [found for section in ("findings", "lesser", "open") for found in record["placed"][section]]
+    placed = [found for section in ("findings", "medium", "lesser", "open") for found in record["placed"][section]]
     assert sorted(placed) == sorted(found["id"] for found in items)
     listed = len(re.findall(r"^\d+\. ", section_text(report, HEADINGS[1]), re.M))
-    for heading in HEADINGS[3], HEADINGS[4]:
+    assert listed == record["sections"]["ranked_highs"]
+    for heading in room.MEDIUM_HEADING, HEADINGS[3], HEADINGS[4]:
         assert section_text(report, heading) == ""
         listed += len(re.findall(r"^\d+\. ", section_text(extra, heading), re.M))
     assert listed == len(items)
@@ -155,12 +158,54 @@ def test_the_sections_follow_the_report_format(notes_dir, room_dir, tmp_path):
     report, record, _ = build_from_notes(notes_dir, room_dir, tmp_path / "run")
     extra = appendix(tmp_path / "run")
     headings = [line[3:] for line in report.splitlines() if line.startswith("## ")]
-    assert headings == [*HEADINGS[:3], LEFT_OUT_HEADING, HEADINGS[5]]
-    assert [line[3:] for line in extra.splitlines() if line.startswith("## ")] == list(HEADINGS[3:])
-    left_out = report.split(f"\n## {LEFT_OUT_HEADING}\n", 1)[1].split("\n## ", 1)[0]
+    assert headings == [HEADINGS[0], BREAKDOWN_HEADING, room.THEMES_HEADING, HEADINGS[1], HEADINGS[2],
+                        LEFT_OUT_HEADING, HEADINGS[5]]
+    assert [line[3:] for line in extra.splitlines() if line.startswith("## ")] == \
+        [room.MEDIUM_HEADING, *HEADINGS[3:]]
+    left_out = block(report, LEFT_OUT_HEADING)
     sections = record["sections"]
-    assert f"{sections['lesser']} lesser issues and {sections['open']} open items" in left_out
-    assert "appendix.md" in left_out
+    assert (f"{sections['mediums']} medium issues, {sections['lesser']} lesser issues and "
+            f"{sections['open']} open items are listed in appendix.md") in left_out
+
+
+def block(report: str, heading: str) -> str:
+    return report.split(f"\n## {heading}\n", 1)[1].split("\n## ", 1)[0]
+
+
+@pytest.mark.parametrize("notes_dir,room_dir", REAL)
+def test_the_breakdown_counts_every_item_by_kind_and_section(notes_dir, room_dir, tmp_path):
+    skip_absent(notes_dir, room_dir)
+    report, record, _ = build_from_notes(notes_dir, room_dir, tmp_path / "run")
+    kinds = {found["id"]: (found.get("kind") or "unnamed").strip().lower() for found in all_items(notes_dir)}
+    columns = ("findings", "medium", "lesser", "open")
+    want: dict[str, list[int]] = {}
+    for place, section in enumerate(columns):
+        for found in record["placed"][section]:
+            want.setdefault(kinds[found], [0] * 4)[place] += 1
+    rows = {}
+    for line in block(report, BREAKDOWN_HEADING).splitlines():
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if line.startswith("|") and len(cells) == 6 and cells[1].isdigit():
+            rows[cells[0].lower()] = [int(cell) for cell in cells[1:]]
+    total = rows.pop("all")
+    assert {kind: counts[:4] for kind, counts in rows.items()} == want
+    assert all(counts[4] == sum(counts[:4]) for counts in rows.values())
+    assert total == [sum(counts[place] for counts in rows.values()) for place in range(5)]
+    assert total[4] == record["items"]
+    assert list(rows) == sorted(rows, key=lambda kind: (-rows[kind][4], kind))
+
+
+@pytest.mark.parametrize("notes_dir,room_dir", REAL)
+def test_the_themes_are_cited_and_the_summary_call_sees_the_breakdown(notes_dir, room_dir, tmp_path):
+    skip_absent(notes_dir, room_dir)
+    report, record, gateway = build_from_notes(notes_dir, room_dir, tmp_path / "run")
+    themes = section_text(report, room.THEMES_HEADING)
+    assert themes.strip()
+    assert BAD_SENTENCE not in themes
+    assert "These terms bind the buyer after closing [" in themes
+    summary_user = [call["messages"][-1]["content"] for call in gateway.calls
+                    if call["messages"][0]["content"] == room.SUMMARY_SYSTEM][0]
+    assert block(report, BREAKDOWN_HEADING).strip() in summary_user
 
 
 @pytest.mark.parametrize("notes_dir,room_dir", REAL)
@@ -275,9 +320,9 @@ def test_mediums_by_amount_then_document_order_lows_and_open_items(tmp_path):
         note("b.txt", {"line": 1, "tier": "low"}, {"line": 3, "tier": "high"}),
     ])
     report, record, _ = build_from_notes(notes_dir, room_dir, tmp_path / "run")
-    findings = record["placed"]["findings"]
-    assert findings == [room.item_id("b.txt", 1), room.item_id("a.txt", 2), room.item_id("a.txt", 0),
-                        room.item_id("a.txt", 1)]
+    assert record["placed"]["findings"] == [room.item_id("b.txt", 1)]
+    assert record["placed"]["medium"] == [room.item_id("a.txt", 2), room.item_id("a.txt", 0),
+                                          room.item_id("a.txt", 1)]
     assert record["placed"]["lesser"] == [room.item_id("a.txt", 3), room.item_id("b.txt", 0)]
     assert record["placed"]["open"] == [room.item_id("a.txt", 4), room.item_id("a.txt", 5)]
     open_items = section_text(appendix(tmp_path / "run"), HEADINGS[4])
