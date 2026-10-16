@@ -54,7 +54,7 @@ from rlm.gateway import PHASE_CAPS, CapExceeded, Completion, Gateway, Ledger, No
 from rlm.ingest import read_document
 from rlm.sections import to_record
 from rlm.verify import check_certainty, check_numbers, strip_citations
-from rlm.write import CALCULATION, EVIDENCE_HEADING, HEADINGS, RECOMMENDATION, split_sentences
+from rlm.write import CALCULATION, EVIDENCE_HEADING, HEADINGS, LEFT_OUT_HEADING, RECOMMENDATION, split_sentences
 
 DEFAULT_MODEL = risknotes.DEFAULT_MODEL
 PHASE = risknotes.PHASE
@@ -580,8 +580,14 @@ def evidence(items: list[dict]) -> list[str]:
     return lines
 
 
-def assemble(groups: dict[str, list[dict]], summary: dict, texts: dict[str, str], quoted: set) -> str:
-    """The report: the five sections then the evidence, every item one numbered line."""
+APPENDIX = "appendix.md"
+
+
+def assemble(groups: dict[str, list[dict]], summary: dict, texts: dict[str, str], quoted: set) -> tuple[str, str]:
+    """The report and its appendix, every item one numbered line in one of them. The report
+    carries the summary, the findings and the most material issue, then names under Left out
+    what the appendix holds: the lesser issues and the open items, each file with the evidence
+    of its own items."""
     parts = [f"## {HEADINGS[0]}", ""]
     if summary["recommendation"]:
         parts += [summary["recommendation"], ""]
@@ -594,12 +600,15 @@ def assemble(groups: dict[str, list[dict]], summary: dict, texts: dict[str, str]
         parts += [" ".join(summary["material"]), ""]
     if summary["calculation"]:
         parts += [summary["calculation"], ""]
-    parts += [f"## {HEADINGS[3]}", ""]
-    parts += numbered_lines([placed_line(item, HEADINGS[3], texts, quoted) for item in groups[LESSER]]) + [""]
-    parts += [f"## {HEADINGS[4]}", ""]
-    parts += numbered_lines([open_line(item, texts, quoted) for item in groups[OPEN]]) + [""]
-    parts += [f"## {EVIDENCE_HEADING}", ""] + evidence(groups[FINDINGS] + groups[LESSER] + groups[OPEN])
-    return "\n".join(parts).rstrip("\n") + "\n"
+    parts += [f"## {LEFT_OUT_HEADING}", "",
+              f"{len(groups[LESSER])} lesser issues and {len(groups[OPEN])} open items are listed in {APPENDIX}.", ""]
+    parts += [f"## {EVIDENCE_HEADING}", ""] + evidence(groups[FINDINGS])
+    extra = [f"## {HEADINGS[3]}", ""]
+    extra += numbered_lines([placed_line(item, HEADINGS[3], texts, quoted) for item in groups[LESSER]]) + [""]
+    extra += [f"## {HEADINGS[4]}", ""]
+    extra += numbered_lines([open_line(item, texts, quoted) for item in groups[OPEN]]) + [""]
+    extra += [f"## {EVIDENCE_HEADING}", ""] + evidence(groups[LESSER] + groups[OPEN])
+    return "\n".join(parts).rstrip("\n") + "\n", "\n".join(extra).rstrip("\n") + "\n"
 
 
 def prepare(notes: list[dict], room_dir: Path) -> tuple[list[dict], dict[str, list[dict]], dict[str, str]]:
@@ -622,8 +631,8 @@ def prepare(notes: list[dict], room_dir: Path) -> tuple[list[dict], dict[str, li
 
 def build(notes_dir: Path, room_dir: Path, run_dir: Path, gateway, batch, model: str,
           rank_effort: str, summary_effort: str) -> dict:
-    """Ranks, summarises and assembles the room from a risknotes out_dir, writes report.md and
-    room.json under run_dir, and returns the record."""
+    """Ranks, summarises and assembles the room from a risknotes out_dir, writes report.md,
+    appendix.md and room.json under run_dir, and returns the record."""
     notes = load_notes(notes_dir)
     items, groups, texts = prepare(notes, room_dir)
     usage = risknotes.Usage()
@@ -634,9 +643,10 @@ def build(notes_dir: Path, room_dir: Path, run_dir: Path, gateway, batch, model:
     quoted: set = set()
     summary, summary_record = summarise(top, gateway, model, summary_effort, usage, batch, texts, quoted,
                                         run_dir / "replies")
-    report = assemble(placed, summary, texts, quoted)
+    report, extra = assemble(placed, summary, texts, quoted)
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "report.md").write_text(report, encoding="utf-8")
+    (run_dir / APPENDIX).write_text(extra, encoding="utf-8")
     record = {
         "model": model,
         "notes": str(notes_dir),
@@ -653,6 +663,7 @@ def build(notes_dir: Path, room_dir: Path, run_dir: Path, gateway, batch, model:
                           "rank_unknown": rank_record["unknown"], "summary_replaced": summary_record["replaced"],
                           "summary_fallback": summary_record["fallback"], "quoted": len(quoted)},
         "report_tokens": estimate_tokens(report),
+        "appendix_tokens": estimate_tokens(extra),
         "usage": usage.record(),
         "ranked": [item["id"] for item in ranked],
         "placed": {section: [item["id"] for item in found] for section, found in placed.items()},
