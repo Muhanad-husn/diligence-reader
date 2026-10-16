@@ -481,3 +481,36 @@ def test_a_reply_of_several_json_objects_is_read_whole():
     assert room.parse_json('{"order": [3, 1]}') == {"order": [3, 1]}
     assert room.parse_json("[1, 2]") == [1, 2]
     assert room.parse_json("no json here") is None
+
+
+class CitingGateway(FakeGateway):
+    """Ranks in the given order and answers the summary with sentences that each name item 1."""
+
+    def __init__(self, sentences):
+        super().__init__()
+        self.sentences = sentences
+
+    def complete(self, model, messages, max_tokens, json=True, effort=None, redraw=True):
+        self.calls.append({"messages": [dict(m) for m in messages]})
+        if messages[0]["content"] == room.RANK_SYSTEM:
+            text = __import__("json").dumps({"order": numbers_in(messages[-1]["content"])})
+        else:
+            text = __import__("json").dumps({
+                "executive_summary": [{"text": text, "items": [1]} for text in self.sentences],
+                "most_material": [], "themes": [], "recommendation": "", "calculation": ""})
+        return Completion(text=text, tokens_in=1000, tokens_out=100, seconds=0.5, model=model)
+
+
+def test_a_summary_figure_another_given_item_carries_is_cited_to_that_item(tmp_path):
+    # The model names item 1 for a figure that only item 2's clause carries: code adds item 2's
+    # citation and keeps the sentence. A figure no given item carries is still replaced.
+    room_dir = text_room(tmp_path)
+    notes_dir = write_notes(tmp_path, [note("a.txt", {"line": 1}, {"line": 5})])
+    gateway = CitingGateway(["The buyer pays $3,000 on a change of control.",
+                             "The buyer pays $7,777 on a change of control."])
+    report, record, _ = build_from_notes(notes_dir, room_dir, tmp_path / "run", gateway)
+    summary = section_text(report, HEADINGS[0])
+    assert "The buyer pays $3,000 on a change of control [a.txt | a.txt#l1] [a.txt | a.txt#l5]." in summary
+    assert "7,777" not in report
+    assert record["fixed_by_code"]["summary_replaced"] == 1
+    assert record["fixed_by_code"]["summary_recited"] == 1
