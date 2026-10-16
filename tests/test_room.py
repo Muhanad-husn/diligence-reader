@@ -471,3 +471,13 @@ def test_a_call_with_no_reply_is_not_saved_and_is_asked_again(notes_dir, room_di
     second = FakeGateway()
     build_from_notes(notes_dir, room_dir, run_dir, second)
     assert [room.RANK_SYSTEM == call["messages"][0]["content"] for call in second.calls] == [False]
+
+
+def test_a_reply_of_several_json_objects_is_read_whole():
+    # A model may split its answer into two objects; every key of every object is kept, the
+    # first value of a repeated key wins.
+    assert room.parse_json('{"a": 1, "b": [2]}\n\n{"b": [9], "c": "x"}') == {"a": 1, "b": [2], "c": "x"}
+    assert room.parse_json('```json\n{"a": 1}\n```') == {"a": 1}
+    assert room.parse_json('{"order": [3, 1]}') == {"order": [3, 1]}
+    assert room.parse_json("[1, 2]") == [1, 2]
+    assert room.parse_json("no json here") is None
