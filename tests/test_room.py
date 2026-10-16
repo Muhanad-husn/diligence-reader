@@ -15,7 +15,7 @@ from rlm.gateway import Completion, NoReply
 from rlm.ingest import read_document
 from rlm.sections import to_record
 from rlm.verify import check_certainty, check_citations, check_numbers, narrative_blocks, trailing_citations
-from rlm.write import HEADINGS, body_lines, citations, is_cited, split_sentences
+from rlm.write import HEADINGS, LEFT_OUT_HEADING, body_lines, citations, is_cited, split_sentences
 from test_phase8_command import write_ledger
 
 REAL = [
@@ -113,6 +113,10 @@ def all_items(notes_dir: Path) -> list[dict]:
     return found
 
 
+def appendix(run_dir: Path) -> str:
+    return (run_dir / "appendix.md").read_text(encoding="utf-8")
+
+
 def section_text(report: str, heading: str) -> str:
     return dict(narrative_blocks(report)).get(heading, "")
 
@@ -129,14 +133,16 @@ def skip_absent(notes_dir: Path, room_dir: Path):
 def test_every_item_is_placed_exactly_once(notes_dir, room_dir, tmp_path):
     skip_absent(notes_dir, room_dir)
     report, record, _ = build_from_notes(notes_dir, room_dir, tmp_path / "run")
+    extra = appendix(tmp_path / "run")
     items = all_items(notes_dir)
     placed = [found for section in ("findings", "lesser", "open") for found in record["placed"][section]]
     assert sorted(placed) == sorted(found["id"] for found in items)
-    listed = 0
-    for heading in HEADINGS[1], HEADINGS[3], HEADINGS[4]:
-        listed += len(re.findall(r"^\d+\. ", section_text(report, heading), re.M))
+    listed = len(re.findall(r"^\d+\. ", section_text(report, HEADINGS[1]), re.M))
+    for heading in HEADINGS[3], HEADINGS[4]:
+        assert section_text(report, heading) == ""
+        listed += len(re.findall(r"^\d+\. ", section_text(extra, heading), re.M))
     assert listed == len(items)
-    evidence = report.split("\n## Evidence\n", 1)[1]
+    evidence = report.split("\n## Evidence\n", 1)[1] + extra.split("\n## Evidence\n", 1)[1]
     anchored = [found for found in items if not found["unanchored"]]
     assert len(re.findall(r"^- ", evidence, re.M)) == len(anchored)
     for found in anchored:
@@ -146,9 +152,15 @@ def test_every_item_is_placed_exactly_once(notes_dir, room_dir, tmp_path):
 @pytest.mark.parametrize("notes_dir,room_dir", REAL)
 def test_the_sections_follow_the_report_format(notes_dir, room_dir, tmp_path):
     skip_absent(notes_dir, room_dir)
-    report, _, _ = build_from_notes(notes_dir, room_dir, tmp_path / "run")
+    report, record, _ = build_from_notes(notes_dir, room_dir, tmp_path / "run")
+    extra = appendix(tmp_path / "run")
     headings = [line[3:] for line in report.splitlines() if line.startswith("## ")]
-    assert headings == list(HEADINGS)
+    assert headings == [*HEADINGS[:3], LEFT_OUT_HEADING, HEADINGS[5]]
+    assert [line[3:] for line in extra.splitlines() if line.startswith("## ")] == list(HEADINGS[3:])
+    left_out = report.split(f"\n## {LEFT_OUT_HEADING}\n", 1)[1].split("\n## ", 1)[0]
+    sections = record["sections"]
+    assert f"{sections['lesser']} lesser issues and {sections['open']} open items" in left_out
+    assert "appendix.md" in left_out
 
 
 @pytest.mark.parametrize("notes_dir,room_dir", REAL)
@@ -156,8 +168,9 @@ def test_every_number_and_certainty_word_is_in_the_cited_sections(notes_dir, roo
     skip_absent(notes_dir, room_dir)
     report, record, _ = build_from_notes(notes_dir, room_dir, tmp_path / "run")
     sections = room_sections(room_dir, [note["doc"] for note in room.load_notes(notes_dir)])
-    assert check_numbers(report, sections) == []
-    assert check_certainty(report, sections) == []
+    for text in report, appendix(tmp_path / "run"):
+        assert check_numbers(text, sections) == []
+        assert check_certainty(text, sections) == []
     assert record["fixed_by_code"]["quoted"] >= 1
 
 
@@ -165,13 +178,14 @@ def test_every_number_and_certainty_word_is_in_the_cited_sections(notes_dir, roo
 def test_every_sentence_is_cited_and_every_citation_resolves(notes_dir, room_dir, tmp_path):
     skip_absent(notes_dir, room_dir)
     report, _, _ = build_from_notes(notes_dir, room_dir, tmp_path / "run")
-    for _, text in narrative_blocks(report):
-        for line in body_lines(text):
-            for sentence in split_sentences(line):
-                assert is_cited(sentence), sentence
     docs = [note["doc"] for note in room.load_notes(notes_dir)]
     sections = room_sections(room_dir, docs)
-    assert check_citations(report, sections, [{"docs": docs}]) == []
+    for whole in report, appendix(tmp_path / "run"):
+        for _, text in narrative_blocks(whole):
+            for line in body_lines(text):
+                for sentence in split_sentences(line):
+                    assert is_cited(sentence), sentence
+        assert check_citations(whole, sections, [{"docs": docs}]) == []
 
 
 @pytest.mark.parametrize("notes_dir,room_dir", REAL)
@@ -266,7 +280,7 @@ def test_mediums_by_amount_then_document_order_lows_and_open_items(tmp_path):
                         room.item_id("a.txt", 1)]
     assert record["placed"]["lesser"] == [room.item_id("a.txt", 3), room.item_id("b.txt", 0)]
     assert record["placed"]["open"] == [room.item_id("a.txt", 4), room.item_id("a.txt", 5)]
-    open_items = section_text(report, HEADINGS[4])
+    open_items = section_text(appendix(tmp_path / "run"), HEADINGS[4])
     assert "Schedule A is missing [a.txt | a.txt#l9]." in open_items and "A term past the end." in open_items
     unanchored_line = next(line for line in open_items.splitlines() if "A term past the end." in line)
     assert not citations(unanchored_line) and "no line" in unanchored_line
@@ -366,15 +380,17 @@ def test_a_finding_sentence_that_fails_a_check_gives_way_to_the_quote(tmp_path):
     ])
     report, record, _ = build_from_notes(notes_dir, room_dir, tmp_path / "run")
     findings = section_text(report, HEADINGS[1])
-    lesser = section_text(report, HEADINGS[3])
-    assert "77,000" not in report and "may pay" not in report
+    extra = appendix(tmp_path / "run")
+    lesser = section_text(extra, HEADINGS[3])
+    assert "77,000" not in report + extra and "may pay" not in report + extra
     assert "Clause 1 binds the buyer [a.txt | a.txt#l1]." in findings
     assert '"Clause 1. The company shall pay' in findings
     assert '"Clause 2. The company shall pay' in lesser
     assert "This clause binds the buyer [a.txt | a.txt#l5]." in findings
     assert record["fixed_by_code"]["quoted"] == 2
     sections = room_sections(room_dir, ["a.txt"])
-    assert check_numbers(report, sections) == [] and check_certainty(report, sections) == []
+    for text in report, extra:
+        assert check_numbers(text, sections) == [] and check_certainty(text, sections) == []
 
 
 def test_a_line_of_many_citations_and_more_words_is_read_at_once():
@@ -396,6 +412,7 @@ def test_a_paid_reply_is_on_disk_at_once_and_a_rerun_does_not_pay_for_it_again(n
     assert len(list((run_dir / "replies").glob("*.json"))) == len(first.calls)
     (run_dir / "report.md").unlink()
     (run_dir / "room.json").unlink()
+    (run_dir / "appendix.md").unlink()
     again, record, second = build_from_notes(notes_dir, room_dir, run_dir)
     assert second.calls == []
     assert again == report
