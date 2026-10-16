@@ -52,7 +52,7 @@ from rlm.coverage import flat
 from rlm.gateway import PHASE_CAPS, CapExceeded, Completion, Gateway, Ledger, NoReply, api_price, estimate_tokens, price, priced
 from rlm.ingest import read_document
 from rlm.sections import to_record
-from rlm.verify import check_numbers, strip_citations
+from rlm.verify import check_certainty, check_numbers, strip_citations
 from rlm.write import CALCULATION, EVIDENCE_HEADING, HEADINGS, RECOMMENDATION, split_sentences
 
 DEFAULT_MODEL = risknotes.DEFAULT_MODEL
@@ -412,12 +412,34 @@ def evidence_records(items: list[dict], texts: dict[str, str]) -> list[dict]:
 
 
 def passes(heading: str, line: str, items: list[dict], texts: dict[str, str]) -> bool:
-    """Says whether verify's number check finds every number of the line in its items."""
-    return not check_numbers(f"## {heading}\n\n{line}\n", evidence_records(items, texts))
+    """Says whether verify's number and certainty checks pass the line against its items: every
+    number is in their sections and no word sits on a certainty rung above theirs."""
+    report = f"## {heading}\n\n{line}\n"
+    records = evidence_records(items, texts)
+    return not check_numbers(report, records) and not check_certainty(report, records)
+
+
+def placed_line(item: dict, heading: str, texts: dict[str, str], quoted: set) -> str:
+    """The item's finding, cited. A sentence of it that fails the number or certainty check
+    gives way to the item's quote, the document's own words, and the item's id goes in quoted;
+    an item with no line in its document has nothing to check against and keeps its finding."""
+    line = cited(finding_text(item), [item])
+    if not item.get("cites") or passes(heading, line, [item], texts):
+        return line
+    quoted.add(item["id"])
+    kept = [sentence for sentence in split_sentences(line) if passes(heading, sentence, [item], texts)]
+    quote = clean(item.get("quote")).strip('"')
+    if quote:
+        reads = cited(f'The document reads: "{quote}"', [item])
+        if passes(heading, reads, [item], texts):
+            kept.append(reads)
+    if not kept:
+        kept.append(cited(f"A {clean(item.get('kind')) or 'unnamed'} term is at this line", [item]))
+    return " ".join(kept)
 
 
 def summary_sentences(entries, top: list[dict], heading: str, want: int, texts: dict[str, str],
-                      record: dict) -> list[str]:
+                      record: dict, quoted: set) -> list[str]:
     """Up to want sentences of one summary section, each cited by code from its item numbers;
     one that fails the number check, or names no item, is replaced by the finding of its first
     item, or of the top item at its place where it names none."""
@@ -434,17 +456,17 @@ def summary_sentences(entries, top: list[dict], heading: str, want: int, texts: 
                 found.append(line)
                 continue
         first = items[0] if items else top[min(place, len(top) - 1)]
-        found.append(cited(finding_text(first), [first]))
+        found.append(placed_line(first, heading, texts, quoted))
         record["replaced"] += 1
     return found
 
 
-def fallback(top: list[dict], want: int) -> list[str]:
-    return [cited(finding_text(item), [item]) for item in top[:want]]
+def fallback(top: list[dict], want: int, heading: str, texts: dict[str, str], quoted: set) -> list[str]:
+    return [placed_line(item, heading, texts, quoted) for item in top[:want]]
 
 
 def summarise(top: list[dict], gateway, model: str, effort: str, usage, batch,
-              texts: dict[str, str]) -> tuple[dict, dict]:
+              texts: dict[str, str], quoted: set) -> tuple[dict, dict]:
     """The executive summary and the most material issue as lines, and the counts."""
     record = {"calls": 0, "items_given": len(top), "replaced": 0, "fallback": False,
               "recommendation": False, "calculation": "none"}
@@ -456,12 +478,12 @@ def summarise(top: list[dict], gateway, model: str, effort: str, usage, batch,
     data = parse_json(text)
     if not isinstance(data, dict):
         data = {}
-    summary = summary_sentences(data.get("executive_summary"), top, HEADINGS[0], 4, texts, record)
-    material = summary_sentences(data.get("most_material"), top, HEADINGS[2], 3, texts, record)
+    summary = summary_sentences(data.get("executive_summary"), top, HEADINGS[0], 4, texts, record, quoted)
+    material = summary_sentences(data.get("most_material"), top, HEADINGS[2], 3, texts, record, quoted)
     if not summary and not material:
         record["fallback"] = True
-    sections["summary"] = summary or fallback(top, 4)
-    sections["material"] = material or fallback(top, 1)
+    sections["summary"] = summary or fallback(top, 4, HEADINGS[0], texts, quoted)
+    sections["material"] = material or fallback(top, 1, HEADINGS[2], texts, quoted)
     recommendation = clean(data.get("recommendation"))
     if recommendation:
         recommendation = re.sub(rf"^{RECOMMENDATION}\s*", "", recommendation)
@@ -520,9 +542,9 @@ def numbered_lines(lines: list[str]) -> list[str]:
     return [f"{number}. {line}" for number, line in enumerate(lines, start=1)]
 
 
-def open_line(item: dict) -> str:
+def open_line(item: dict, texts: dict[str, str], quoted: set) -> str:
     if item.get("anchor"):
-        return cited(finding_text(item), [item])
+        return placed_line(item, HEADINGS[4], texts, quoted)
     return (f"{finding_text(item).rstrip('.')}. It has no line in {item['doc']}: the note named one "
             "outside the document, so it carries no citation.")
 
@@ -541,7 +563,7 @@ def evidence(items: list[dict]) -> list[str]:
     return lines
 
 
-def assemble(groups: dict[str, list[dict]], summary: dict) -> str:
+def assemble(groups: dict[str, list[dict]], summary: dict, texts: dict[str, str], quoted: set) -> str:
     """The report: the five sections then the evidence, every item one numbered line."""
     parts = [f"## {HEADINGS[0]}", ""]
     if summary["recommendation"]:
@@ -549,16 +571,16 @@ def assemble(groups: dict[str, list[dict]], summary: dict) -> str:
     if summary["summary"]:
         parts += [" ".join(summary["summary"]), ""]
     parts += [f"## {HEADINGS[1]}", ""]
-    parts += numbered_lines([cited(finding_text(item), [item]) for item in groups[FINDINGS]]) + [""]
+    parts += numbered_lines([placed_line(item, HEADINGS[1], texts, quoted) for item in groups[FINDINGS]]) + [""]
     parts += [f"## {HEADINGS[2]}", ""]
     if summary["material"]:
         parts += [" ".join(summary["material"]), ""]
     if summary["calculation"]:
         parts += [summary["calculation"], ""]
     parts += [f"## {HEADINGS[3]}", ""]
-    parts += numbered_lines([cited(finding_text(item), [item]) for item in groups[LESSER]]) + [""]
+    parts += numbered_lines([placed_line(item, HEADINGS[3], texts, quoted) for item in groups[LESSER]]) + [""]
     parts += [f"## {HEADINGS[4]}", ""]
-    parts += numbered_lines([open_line(item) for item in groups[OPEN]]) + [""]
+    parts += numbered_lines([open_line(item, texts, quoted) for item in groups[OPEN]]) + [""]
     parts += [f"## {EVIDENCE_HEADING}", ""] + evidence(groups[FINDINGS] + groups[LESSER] + groups[OPEN])
     return "\n".join(parts).rstrip("\n") + "\n"
 
@@ -592,8 +614,9 @@ def build(notes_dir: Path, room_dir: Path, run_dir: Path, gateway, batch, model:
     placed = {FINDINGS: ranked + order_mediums(groups["medium"]), LESSER: groups[LESSER], OPEN: groups[OPEN]}
     pool = placed[FINDINGS] + placed[LESSER] + [item for item in placed[OPEN] if item.get("anchor")]
     top, _ = summary_top(pool, len(ranked), gateway, model)
-    summary, summary_record = summarise(top, gateway, model, summary_effort, usage, batch, texts)
-    report = assemble(placed, summary)
+    quoted: set = set()
+    summary, summary_record = summarise(top, gateway, model, summary_effort, usage, batch, texts, quoted)
+    report = assemble(placed, summary, texts, quoted)
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "report.md").write_text(report, encoding="utf-8")
     record = {
@@ -610,7 +633,7 @@ def build(notes_dir: Path, room_dir: Path, run_dir: Path, gateway, batch, model:
                      "unanchored": sum(1 for item in placed[OPEN] if not item.get("anchor"))},
         "fixed_by_code": {"rank_left_out": rank_record["left_out"], "rank_repeated": rank_record["repeated"],
                           "rank_unknown": rank_record["unknown"], "summary_replaced": summary_record["replaced"],
-                          "summary_fallback": summary_record["fallback"]},
+                          "summary_fallback": summary_record["fallback"], "quoted": len(quoted)},
         "report_tokens": estimate_tokens(report),
         "usage": usage.record(),
         "ranked": [item["id"] for item in ranked],

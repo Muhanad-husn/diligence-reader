@@ -362,7 +362,7 @@ def test_a_finding_sentence_that_fails_a_check_gives_way_to_the_quote(tmp_path):
         note("a.txt",
              {"line": 1, "finding": "Clause 1 binds the buyer. The buyer would owe $77,000 at closing."},
              {"line": 3, "finding": "The company may pay on a change of control.", "tier": "low"},
-             {"line": 5}),
+             {"line": 5, "finding": "This clause binds the buyer."}),
     ])
     report, record, _ = build_from_notes(notes_dir, room_dir, tmp_path / "run")
     findings = section_text(report, HEADINGS[1])
@@ -371,7 +371,7 @@ def test_a_finding_sentence_that_fails_a_check_gives_way_to_the_quote(tmp_path):
     assert "Clause 1 binds the buyer [a.txt | a.txt#l1]." in findings
     assert '"Clause 1. The company shall pay' in findings
     assert '"Clause 2. The company shall pay' in lesser
-    assert "Clause at line 5 binds the buyer [a.txt | a.txt#l5]." in findings
+    assert "This clause binds the buyer [a.txt | a.txt#l5]." in findings
     assert record["fixed_by_code"]["quoted"] == 2
     sections = room_sections(room_dir, ["a.txt"])
     assert check_numbers(report, sections) == [] and check_certainty(report, sections) == []
