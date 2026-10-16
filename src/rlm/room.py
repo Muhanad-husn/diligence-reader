@@ -520,10 +520,38 @@ def summary_sentences(entries, top: list[dict], heading: str, want: int, texts: 
             if passes(heading, line, items, texts):
                 found.append(line)
                 continue
+            more = recited(entry["text"], items, top, heading, texts)
+            if more:
+                found.append(cited(entry["text"], more))
+                record["recited"] += 1
+                continue
         first = items[0] if items else top[min(place, len(top) - 1)]
         found.append(placed_line(first, heading, texts, quoted))
         record["replaced"] += 1
     return found
+
+
+def failures(heading: str, text: str, items: list[dict], texts: dict[str, str]) -> int:
+    report = f"## {heading}\n\n{cited(text, items)}\n"
+    records = evidence_records(items, texts)
+    return len(check_numbers(report, records)) + len(check_certainty(report, records))
+
+
+def recited(text: str, items: list[dict], top: list[dict], heading: str, texts: dict[str, str]) -> list[dict] | None:
+    """The items a summary sentence rests on with the given items added whose sections carry
+    what its own items lack, or None where no given item makes it pass. A model that names the
+    wrong item for a figure the room holds keeps its sentence; a figure no item holds does not."""
+    items = list(items)
+    left = failures(heading, text, items, texts)
+    for item in top:
+        if item in items:
+            continue
+        found = failures(heading, text, items + [item], texts)
+        if found < left:
+            items, left = items + [item], found
+        if not left:
+            return items
+    return None
 
 
 def fallback(top: list[dict], want: int, heading: str, texts: dict[str, str], quoted: set) -> list[str]:
@@ -534,7 +562,7 @@ def summarise(top: list[dict], gateway, model: str, effort: str, usage, batch,
               texts: dict[str, str], quoted: set, replies: Path | None = None,
               table: str = "") -> tuple[dict, dict]:
     """The executive summary and the most material issue as lines, and the counts."""
-    record = {"calls": 0, "items_given": len(top), "replaced": 0, "fallback": False,
+    record = {"calls": 0, "items_given": len(top), "replaced": 0, "recited": 0, "fallback": False,
               "recommendation": False, "calculation": "none"}
     sections = {"summary": [], "material": [], "themes": [], "recommendation": None, "calculation": None}
     if not top:
@@ -722,6 +750,7 @@ def build(notes_dir: Path, room_dir: Path, run_dir: Path, gateway, batch, model:
                      "unanchored": sum(1 for item in placed[OPEN] if not item.get("anchor"))},
         "fixed_by_code": {"rank_left_out": rank_record["left_out"], "rank_repeated": rank_record["repeated"],
                           "rank_unknown": rank_record["unknown"], "summary_replaced": summary_record["replaced"],
+                          "summary_recited": summary_record["recited"],
                           "summary_fallback": summary_record["fallback"], "quoted": len(quoted)},
         "report_tokens": estimate_tokens(report),
         "appendix_tokens": estimate_tokens(extra),
