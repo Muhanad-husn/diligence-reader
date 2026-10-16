@@ -514,3 +514,15 @@ def test_a_summary_figure_another_given_item_carries_is_cited_to_that_item(tmp_p
     assert "7,777" not in report
     assert record["fixed_by_code"]["summary_replaced"] == 1
     assert record["fixed_by_code"]["summary_recited"] == 1
+
+
+def test_a_summary_figure_is_not_cited_to_a_document_the_sentence_did_not_name(tmp_path):
+    # The same figure in another contract is a coincidence, not the source: the sentence names
+    # a.txt, so b.txt's clause cannot be added to carry its figure.
+    room_dir = text_room(tmp_path)
+    notes_dir = write_notes(tmp_path, [note("a.txt", {"line": 1}), note("b.txt", {"line": 5})])
+    gateway = CitingGateway(["The buyer pays $3,000 on a change of control."])
+    report, record, _ = build_from_notes(notes_dir, room_dir, tmp_path / "run", gateway)
+    assert "3,000 on a change of control [" not in section_text(report, HEADINGS[0])
+    assert record["fixed_by_code"]["summary_recited"] == 0
+    assert record["fixed_by_code"]["summary_replaced"] == 1
