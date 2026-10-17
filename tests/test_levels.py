@@ -883,3 +883,125 @@ def test_a_handle_only_inside_a_citation_bracket_counts_zero(tmp_path):
     assert all(entry["handles_in_prose"] == 0 for entry in record["sections"].values())
     assert record["level_3"]["handles_in_prose"] == 0
     assert record["failures"]["handles_in_prose"] == 0
+
+
+# ---------------------------------------------------------------- an agreement's own figures
+
+FEE = "$100,000"
+
+
+def share_fee(monkeypatch, sharers: list[str], own_for_a01: bool = True) -> None:
+    """Gives each document in sharers a medium item carrying the fee, so that many agreements carry
+    one figure. A01 keeps its own $5,000,000 loan where own_for_a01 is true, and loses its amount
+    where it is not."""
+    docs = {doc: list(lines) for doc, lines in DOCS.items()}
+    raw = {doc: [dict(item) for item in items] for doc, items in RAW.items()}
+    docs["a.txt"][6] = f"The loan is repayable on December 31, 2006, with a fee of {FEE}."
+    docs["b.txt"][2] = f"Acme guarantees the obligations of its subsidiary up to $2,000,000 and pays {FEE}."
+    docs["d.txt"][2] = f"Each party keeps the other's information confidential and pays {FEE}."
+    raw["a.txt"][2]["amount"] = FEE
+    raw["b.txt"][0]["amount"] = f"$2,000,000 and {FEE}"
+    raw["d.txt"][0].update({"tier": "medium", "amount": FEE})
+    if not own_for_a01:
+        raw["a.txt"][0]["amount"] = None
+    for doc in ("a.txt", "b.txt", "d.txt"):
+        if doc != "a.txt" and doc not in sharers:
+            raw[doc] = [dict(item) for item in RAW[doc]]
+            docs[doc] = list(DOCS[doc])
+    monkeypatch.setitem(globals(), "DOCS", docs)
+    monkeypatch.setitem(globals(), "RAW", raw)
+
+
+def agreement_with(handle: str, *amounts: str) -> dict:
+    items = [{"tier": "medium", "amount": amount, "finding": "x"} for amount in amounts]
+    return {"handle": handle, "items": items, "questions": [2]}
+
+
+def fee_writer(user):
+    return f"Acme owes a fee of {FEE} on the loan [A01]." if question_of(user) == 2 else Fake.writer(user)
+
+
+def test_a_figure_three_agreements_share_is_not_an_own_figure():
+    found = [agreement_with("A01", "$5,000,000", FEE), agreement_with("A02", FEE), agreement_with("A03", FEE)]
+    assert levels.OWN_FIGURE_LIMIT == 2
+    assert levels.wanted_figures(found[0], found) == ["5000000"]
+
+
+def test_a_figure_two_agreements_share_is_still_own_and_zero_cents_are_the_same_figure():
+    found = [agreement_with("A01", "$5,000,000", FEE), agreement_with("A02", "$100,000.00")]
+    assert levels.wanted_figures(found[0], found) == ["5000000", "100000"]
+    assert levels.wanted_figures(found[1], found) == ["100000.00"]
+
+
+def test_an_agreement_with_no_own_figure_wants_all_its_figures():
+    found = [agreement_with("A01", FEE), agreement_with("A02", FEE), agreement_with("A03", FEE)]
+    assert levels.wanted_figures(found[0], found) == ["100000"]
+    assert levels.wanted_figures(agreement_with("A09"), found) == []
+
+
+def test_citing_only_a_shared_figure_goes_back_with_the_own_figure_on_the_figures_line(tmp_path, monkeypatch):
+    share_fee(monkeypatch, ["b.txt", "d.txt"])
+    gateway = Fake(writer=fee_writer)
+    code, run_dir = run(tmp_path, gateway, "--questions", "2")
+    assert code == 0
+    covers = gateway.of("cover")
+    assert len(covers) == 1
+    figures_line = next(line for line in covers[0]["user"].splitlines() if line.startswith("Figures: "))
+    assert "$5,000,000" in figures_line
+    assert FEE not in figures_line
+    _, _, record = outputs(run_dir)
+    assert record["sections"]["2"]["figure_reasked"] == ["A01"]
+    assert record["sections"]["2"]["figured"] == ["A01"]
+    assert record["sections"]["2"]["unfigured"] == []
+
+
+def test_citing_the_own_figure_is_enough(tmp_path, monkeypatch):
+    share_fee(monkeypatch, ["b.txt", "d.txt"])
+    gateway = Fake()
+    code, run_dir = run(tmp_path, gateway, "--questions", "2")
+    assert code == 0
+    assert gateway.of("cover") == []
+    _, _, record = outputs(run_dir)
+    assert record["sections"]["2"]["figure_reasked"] == []
+    assert record["sections"]["2"]["figured"] == ["A01"]
+
+
+def test_a_figure_shared_by_exactly_two_agreements_is_own_so_citing_it_is_enough(tmp_path, monkeypatch):
+    share_fee(monkeypatch, ["b.txt"])
+    gateway = Fake(writer=fee_writer)
+    code, run_dir = run(tmp_path, gateway, "--questions", "2")
+    assert code == 0
+    assert gateway.of("cover") == []
+    _, _, record = outputs(run_dir)
+    assert record["sections"]["2"]["figure_reasked"] == []
+    assert record["sections"]["2"]["figured"] == ["A01"]
+
+
+def test_an_agreement_with_only_shared_figures_is_figured_by_any_of_them(tmp_path, monkeypatch):
+    share_fee(monkeypatch, ["b.txt", "d.txt"], own_for_a01=False)
+    gateway = Fake(writer=fee_writer)
+    code, run_dir = run(tmp_path, gateway, "--questions", "2")
+    assert code == 0
+    assert gateway.of("cover") == []
+    _, _, record = outputs(run_dir)
+    assert record["sections"]["2"]["figured"] == ["A01"]
+    assert record["sections"]["2"]["unfigured"] == []
+
+
+def test_the_counter_agrees_with_the_section_under_the_own_figure_rule(tmp_path, monkeypatch):
+    share_fee(monkeypatch, ["b.txt", "d.txt"])
+    gateway = Fake(writer=fee_writer, cover=lambda user: "")
+    code, run_dir = run(tmp_path, gateway, "--questions", "2")
+    assert code == 0
+    _, _, record = outputs(run_dir)
+    assert record["sections"]["2"]["unfigured"] == ["A01"]
+    assert record["counter"]["lost"] == 0
+    found = [agreement_with("A01", "$5,000,000", FEE), agreement_with("A02", FEE), agreement_with("A03", FEE)]
+    for other in found[1:]:
+        other["questions"] = []
+    records = {2: {"cited": ["A01"], "figured": [], "unfigured": []}}
+    everyone = {"A01", "A02", "A03"}
+    assert levels.coverage_losses(found, records, everyone, []) == ["A01 question 2 figures"]
+    records[2]["unfigured"] = ["A01"]
+    left_out = [{"handle": "A01", "questions": [], "unfigured": [2]}]
+    assert levels.coverage_losses(found, records, everyone, left_out) == []

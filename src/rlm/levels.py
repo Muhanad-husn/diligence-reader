@@ -103,6 +103,11 @@ COVERED_QUESTIONS = (1, 2, 3, 4)
 # deal trigger and a debt, where a figure folded into a group total never reaches the report.
 FIGURE_QUESTIONS = (1, 2)
 
+# The most agreements of the room that may carry a figure for it to be an agreement's own: a figure
+# many agreements share, a threshold or a note amount, shows none of them was figured. An
+# amendment and its original may share one.
+OWN_FIGURE_LIMIT = 2
+
 # The answer tokens a writer reply is planned at: a base, and this many for each agreement it must
 # cover. Past room.ANSWER_LIMIT the call is refused before it is sent.
 WRITER_ANSWER_BASE = 600
@@ -457,12 +462,25 @@ def figured(handle: str, wanted: list[str], paragraphs: list[list[dict]]) -> boo
     return False
 
 
-def figure_block(agreement: dict) -> str:
+def wanted_figures(agreement: dict, found: list[dict]) -> list[str]:
+    """The figures a paragraph citing the agreement must carry one of: its own figures, those that
+    at most OWN_FIGURE_LIMIT agreements of the room carry, or all of its figures where it has none."""
+    shared: dict[str, int] = {}
+    for other in found:
+        for number in {same_figure(number) for number in figures(other)}:
+            shared[number] = shared.get(number, 0) + 1
+    mine = figures(agreement)
+    own = [number for number in mine if shared.get(same_figure(number), 0) <= OWN_FIGURE_LIMIT]
+    return own or mine
+
+
+def figure_block(agreement: dict, wanted: list[str]) -> str:
     """An agreement as a cover call reads it where its figures are wanted: its block and the
-    amounts of its high and medium items that carry a figure, as the notes write them."""
+    amounts of its high and medium items that carry a wanted figure, as the notes write them."""
     amounts = [flat(item["amount"]) for item in agreement["items"]
                if room.tier(item) in ("high", "medium") and item.get("amount")
-               and set(sentence_numbers(flat(item["amount"]))) & set(figures(agreement))]
+               and {same_figure(number) for number in sentence_numbers(flat(item["amount"]))}
+               & {same_figure(number) for number in wanted}]
     return agreement_block(agreement) + "\nFigures: " + "; ".join(dict.fromkeys(amounts))
 
 
@@ -786,12 +804,12 @@ def write_section(question: int, found: list[dict], index: Room, gateway, model:
     if not lines_of_text(text):
         record["writer_failed"] = True
     paragraphs = settle(lines_of_text(text), heading, index, gateway, model, usage, batch, replies, record)
-    wanted = {handle: figures(index.by_handle[handle]) for handle in tagged} \
+    wanted = {handle: wanted_figures(index.by_handle[handle], found) for handle in tagged} \
         if question in FIGURE_QUESTIONS else {}
     wanted = {handle: found for handle, found in wanted.items() if found}
 
     def block(handle: str) -> str:
-        return figure_block(index.by_handle[handle]) if handle in wanted else by_handle[handle]
+        return figure_block(index.by_handle[handle], wanted[handle]) if handle in wanted else by_handle[handle]
 
     if question in COVERED_QUESTIONS:
         cited = cited_handles(paragraphs)
@@ -968,7 +986,7 @@ def coverage_losses(found: list[dict], records: dict[int, dict], cited_anywhere:
                 continue
             if handle not in record["cited"] and question not in listed.get(handle, set()):
                 lost.append(f"{handle} question {question}")
-            elif question in FIGURE_QUESTIONS and figures(agreement) and handle in record["cited"] \
+            elif question in FIGURE_QUESTIONS and wanted_figures(agreement, found) and handle in record["cited"] \
                     and handle not in record["figured"] and question not in bare.get(handle, set()):
                 lost.append(f"{handle} question {question} figures")
     return lost
