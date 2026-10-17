@@ -200,10 +200,10 @@ MAX_DRAWS = 2
 # $3 from the reserve on 2026-10-04 and $6 more on 2026-10-05 for #160, whose two rankers are
 # tried on two sealed rooms; that reason is written there too. Phase 9 is the sealed room of
 # #170, $10.50 from the reserve, so that run is capped apart from phase 8's nearly spent cap;
-# the founder added $2 on 2026-10-17 for the unseen rooms of private #5.
+# the founder added $2 on 2026-10-17 for the unseen rooms of private #5, and $2 more the same day.
 TOTAL_CEILING = 50.0
 PHASE_CAPS: dict[int, float] = {
-    0: 0.0, 1: 0.0, 2: 8.0, 3: 0.0, 4: 0.0, 5: 9.0, 6: 15.0, 7: 4.0, 8: 11.5, 9: 12.5
+    0: 0.0, 1: 0.0, 2: 8.0, 3: 0.0, 4: 0.0, 5: 9.0, 6: 15.0, 7: 4.0, 8: 11.5, 9: 14.5
 }
 
 BASE_URL = "https://openrouter.ai/api/v1"
