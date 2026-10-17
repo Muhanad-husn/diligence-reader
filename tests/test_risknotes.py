@@ -146,14 +146,39 @@ def test_a_bad_line_put_right_on_the_reask_is_anchored():
     assert note["unanchored"] == 0
 
 
-def test_a_reply_cut_off_is_an_error_for_that_document_and_never_halved():
+def test_a_reply_cut_off_is_asked_once_more_then_an_error_for_that_part_and_never_halved():
     lines = lines_of(10)
-    gateway = FakeGateway([NoReply("cut", tokens_in=5000, tokens_out=32000, cut_off=True)])
+    cut = NoReply("cut", tokens_in=5000, tokens_out=32000, cut_off=True)
+    gateway = FakeGateway([cut, cut])
     note = risknotes.note_document("a.txt", lines, gateway, None, HAIKU_CODE, "high")
-    assert len(gateway.calls) == 1
+    assert len(gateway.calls) == 2
+    assert gateway.calls[0]["messages"] == gateway.calls[1]["messages"]
     assert "cut off" in note["error"]
     assert note["items"] == []
-    assert note["usage"]["tokens_out"] == 32000
+    assert note["usage"]["tokens_out"] == 64000
+    assert note["failed_parts"] == [[1, 10]]
+
+
+def test_a_failed_part_is_retried_and_its_items_kept():
+    # Fix 6: a part whose call fails is asked once more, and a reply on the retry is kept.
+    lines = lines_of(10)
+    gateway = FakeGateway([NoReply("none", tokens_in=10, tokens_out=0), answer(item(3)), answer(item(8))])
+    note = risknotes.note_document("a.txt", lines, gateway, None, HAIKU_CODE, "high",
+                                   ranges=[(1, 5, 100), (6, 10, 100)])
+    assert len(gateway.calls) == 3
+    assert [found["anchor"] for found in note["items"]] == ["a.txt#l3", "a.txt#l8"]
+    assert note["error"] is None and note["failed_parts"] == []
+
+
+def test_a_part_that_fails_twice_does_not_drop_the_rest_of_the_contract():
+    lines = lines_of(10)
+    gateway = FakeGateway(["not json", "still not json", answer(item(8))])
+    note = risknotes.note_document("a.txt", lines, gateway, None, HAIKU_CODE, "high",
+                                   ranges=[(1, 5, 100), (6, 10, 100)])
+    assert len(gateway.calls) == 3
+    assert [found["anchor"] for found in note["items"]] == ["a.txt#l8"]
+    assert "lines 1 to 5" in note["error"]
+    assert note["failed_parts"] == [[1, 5]]
 
 
 # ---------------------------------------------------------------- the 100K line
@@ -267,13 +292,14 @@ def test_with_a_counter_the_printed_estimate_is_the_count(tmp_path, capsys):
     assert len(gateway.counted) == 2
 
 
-def test_a_cut_off_reply_is_one_draw_never_redrawn_and_its_draws_are_recorded():
+def test_a_cut_off_reply_is_never_redrawn_by_the_gateway_and_its_draws_are_recorded():
     lines = lines_of(10)
-    gateway = FakeGateway([NoReply("cut", tokens_in=5000, tokens_out=64000, cut_off=True, draws=1)])
+    cut = NoReply("cut", tokens_in=5000, tokens_out=64000, cut_off=True, draws=1)
+    gateway = FakeGateway([cut, cut])
     note = risknotes.note_document("a.txt", lines, gateway, None, HAIKU_CODE, "high")
-    assert len(gateway.calls) == 1 and gateway.calls[0]["redraw"] is False
+    assert len(gateway.calls) == 2 and all(call["redraw"] is False for call in gateway.calls)
     assert "cut off" in note["error"]
-    assert note["usage"]["draws"] == 1 and note["usage"]["calls"] == 1
+    assert note["usage"]["draws"] == 2 and note["usage"]["calls"] == 2
 
 
 def test_draws_are_summed_in_the_usage_and_the_summary(tmp_path):

@@ -20,9 +20,10 @@ This step asks a question whose answer is short by nature and lets code do the c
    An item whose line is outside the document is asked about once more in the same
    conversation; if still outside, it is kept with its finding, marked unanchored and counted.
 4. The reply cap is MAX_TOKENS and holds thinking plus the answer, which at high effort ran
-   20K to 31K tokens a call. A reply still cut off is an error for that document: nothing is
-   halved, and the call is made with redraw off so the gateway does not draw it a second time
-   behind our back. The draws each document took are recorded in its usage.
+   20K to 31K tokens a call. The call is made with redraw off so the gateway does not draw it
+   a second time behind our back. A part whose call fails, cut off or not, is asked once more;
+   a part that fails twice is an error for that part, named in failed_parts, and the parts
+   after it are still read. Nothing is halved. The draws each document took are recorded.
 5. Money: the estimate is printed before any call, and without --yes nothing else happens.
    With --yes the calls are one batch of the ledger, booked as one row under --phase, and the
    phase cap refuses before anything is sent.
@@ -90,9 +91,6 @@ OUTPUT_FACTOR = 0.30
 # Counting a prompt that did not fit is repeated at most this many times, each time with the
 # ratio the last count found.
 MAX_REPLANS = 8
-
-# The length a quote is cut to for display. It never drops an item.
-QUOTE_DISPLAY = 600
 
 # How far, in lines, an old finding may stand from a new item's line and still be covered.
 NEAR = 5
@@ -300,9 +298,8 @@ def collapse(text: str) -> str:
 
 
 def quote_of(lines: list[str], line: int, end_line: int) -> str:
-    """The document's own words on lines line to end_line, collapsed, cut for display."""
-    quote = collapse(" ".join(lines[line - 1 : end_line]))
-    return quote if len(quote) <= QUOTE_DISPLAY else quote[: QUOTE_DISPLAY - 3] + "..."
+    """The document's own words on lines line to end_line, collapsed, whole."""
+    return collapse(" ".join(lines[line - 1 : end_line]))
 
 
 def as_line(value) -> int | None:
@@ -412,33 +409,49 @@ def ask_part(doc: str, lines: list[str], first: int, last: int, gateway, batch, 
     return reply["what"], items
 
 
+# A part whose call fails is asked this many times in all.
+PART_TRIES = 2
+
+
+def ask_part_again(doc: str, lines: list[str], first: int, last: int, gateway, batch, model: str,
+                   effort: str, usage: Usage) -> tuple[str | None, list[dict] | None, str | None]:
+    """One part's call, asked once more where it fails: its what and items, or None and the
+    reason the last try failed."""
+    reason = None
+    for _ in range(PART_TRIES):
+        try:
+            what, raw_items = ask_part(doc, lines, first, last, gateway, batch, model, effort, usage)
+            return what, raw_items, None
+        except NoReply as exc:
+            reason = ("the reply was cut off at its cap" if exc.cut_off else "no reply") + f": {exc}"
+        except ValueError as exc:
+            reason = f"the reply is not the JSON asked for: {exc}"
+        except Exception as exc:
+            if stops_every_call(exc):
+                raise
+            reason = f"{type(exc).__name__}: {exc}"
+    return None, None, reason
+
+
 def note_document(doc: str, lines: list[str], gateway, batch, model: str, effort: str,
                   ranges: list[tuple[int, int, int]] | None = None) -> dict:
     """The risk note of one document: what it is, its items, the unanchored count, any error,
-    the document's estimated tokens and the usage. ranges is the document's plan_parts, made
-    here when not given."""
+    the parts that failed twice, the document's estimated tokens and the usage. ranges is the
+    document's plan_parts, made here when not given."""
     usage = Usage()
     started = time.monotonic()
     whats: list[str] = []
     items: list[dict] = []
-    error = None
+    errors: list[str] = []
+    failed: list[list[int]] = []
     if ranges is None:
         ranges = plan_parts(doc, lines, gateway, model)
     for first, last, _ in ranges:
-        try:
-            what, raw_items = ask_part(doc, lines, first, last, gateway, batch, model, effort, usage)
-        except NoReply as exc:
-            reason = "the reply was cut off at its cap" if exc.cut_off else "no reply"
-            error = f"lines {first} to {last}: {reason}: {exc}"
-            break
-        except ValueError as exc:
-            error = f"lines {first} to {last}: the reply is not the JSON asked for: {exc}"
-            break
-        except Exception as exc:
-            if stops_every_call(exc):
-                raise
-            error = f"lines {first} to {last}: {type(exc).__name__}: {exc}"
-            break
+        what, raw_items, reason = ask_part_again(doc, lines, first, last, gateway, batch, model, effort, usage)
+        if reason is not None:
+            errors.append(f"lines {first} to {last}: {reason}")
+            failed.append([first, last])
+            continue
         if isinstance(what, str) and what.strip():
             whats.append(what.strip())
         items += [build_item(doc, lines, raw) for raw in raw_items]
@@ -450,7 +463,8 @@ def note_document(doc: str, lines: list[str], gateway, batch, model: str, effort
         "what": whats[0] if whats else None,
         "items": items,
         "unanchored": sum(1 for found in items if found["unanchored"]),
-        "error": error,
+        "error": "; ".join(errors) or None,
+        "failed_parts": failed,
         "doc_tokens": estimate_tokens("\n".join(lines)),
         "parts": len(ranges),
         "prompt_tokens": sum(tokens for _, _, tokens in ranges),

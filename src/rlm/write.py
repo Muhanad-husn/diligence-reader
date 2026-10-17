@@ -191,6 +191,8 @@ ABBREVIATIONS = (
     "ms.",
     "dr.",
     "st.",
+    "cdn.",
+    "bros.",
 )
 
 # The text up to and including a full stop, where that full stop closes an abbreviation or an
@@ -715,6 +717,10 @@ LEFT_OUT_HEADING = "Left out"
 # The heading of a code written table that counts a room's items by kind and section. Its
 # numbers are counts of the items, not words of the documents, so no check reads it as prose.
 BREAKDOWN_HEADING = "Breakdown"
+
+# The heading of a code written list of the documents whose copy in the room is incomplete, to
+# request from the seller. It names documents, not findings, so no check reads it as prose.
+REQUEST_HEADING = "Documents to request from the seller"
 
 # The sections of a document's own evidence, in the order the schedule writes them.
 EVIDENCE_SECTIONS = ("Timeline", "Names", "Figures", "Models blind to it")
