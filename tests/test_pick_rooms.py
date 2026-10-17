@@ -23,7 +23,7 @@ from rlm.notes import note_name
 
 ARMS = ("llm", "jev")
 
-# The planted-fact recall phase 8 scored on each sample, from PLAN.md's status table.
+# The planted-fact recall phase 8 scored on each sample, from archive/PLAN-2026-10-16.md's status table.
 PHASE_8_RECALL = {"atlas": 100.0, "northwind": 87.5, "northstar-dental": 100.0}
 
 # The recall the pick arms measured, the recorded result of issue #160.

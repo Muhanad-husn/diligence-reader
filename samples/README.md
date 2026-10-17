@@ -1,7 +1,7 @@
 # Samples
 
-Four corpora. The first three are the gate: every phase passes on all three before the next
-phase starts. The fourth is run once at the end. Phase 0 turns each raw key below into one
+Four corpora. The first three are pytest fixtures; no model run has used them since 2026-10-11,
+and the gate is unseen real rooms (see `RULES.md`). The fourth was the final check of phase 7. Phase 0 turns each raw key below into one
 `key.json` of the same shape (facts, each with its documents, its number or quote, and the
 phase that must carry it) and writes each sample a brief in the shape of sample 1's.
 
@@ -26,8 +26,8 @@ phase that must carry it) and writes each sample a brief in the shape of sample 
 ## 2. `northwind` (Northwind Logistics Software, acquirer Summit Industrial)
 
 - Documents: `northwind/sample_data_room/Northwind_Logistics/`, 11 markdown renderings of
-  PDFs and one workbook, plus `_reference/buyer_overview.pdf.md`. Brief to be written in phase
-  0 from `northwind/upstream-README.md` and `deal-config.json`.
+  PDFs and one workbook, plus `_reference/buyer_overview.pdf.md`. Its brief is
+  `northwind/brief.md`, written in phase 0 from `northwind/upstream-README.md` and `deal-config.json`.
 - Raw key: the table in `northwind/upstream-README.md`. By construction:
   - Hero: `msa_meridian_freight.pdf.md` section 12.3(c), termination effective immediately on a
     change of control, no cure, no wind-down; `arr_schedule.xlsx.md` puts Meridian at
@@ -45,7 +45,7 @@ phase that must carry it) and writes each sample a brief in the shape of sample 
 
 ## 3. `northstar-dental` (Northstar Dental Group)
 
-- Documents: `northstar-dental/`, 13 markdown and xlsx files. Brief to be written in phase 0.
+- Documents: `northstar-dental/`, 13 markdown and xlsx files. Its brief is `northstar-dental/brief.md`.
 - Raw key: `northstar-dental/metadata/contradictions.json` (C-001: CIM claims 18.0% growth,
   workbook shows $22.2m to $24.8m, 11.7%), `metadata/ground_truth_qa.yaml` (five questions:
   2025 revenue, growth, the contradiction, the highest vendor dependency, payor concentration),
@@ -56,6 +56,6 @@ phase that must carry it) and writes each sample a brief in the shape of sample 
 
 ## 4. `yahoo` (Verizon and Yahoo, 2016 to 2017)
 
-Final check only, phase 7. Public SEC filings, public domain, fetched by a script written in
-phase 7 and kept out of git. See `yahoo/README.md` for the document list and the key from the
+Final check of phase 7 (done 2026-09-09). Public SEC filings, public domain, fetched by a
+script written in phase 7 and kept out of git. See `yahoo/README.md` for the document list and the key from the
 public record.

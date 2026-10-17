@@ -125,7 +125,7 @@ from rlm.words import fold
 PHASE = 2
 
 # The bake-off's winner, the cheapest row whose pass a carried every phase 2 fact of every
-# sample (PLAN.md section 5).
+# sample (archive/PLAN-2026-10-16.md section 5).
 DEFAULT_MODEL = "z-ai/glm-5.3-flash"
 
 # Documents in flight at once, as the winning run's leaf did.

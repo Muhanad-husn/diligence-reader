@@ -467,7 +467,7 @@ def test_evidence_section_gives_each_document_its_own_heading(report):
 
 # ---------------------------------------------------------------- the grade on the artefact
 
-# The bar for the rubric score on sample 1, PLAN.md section 10, set by the founder for this
+# The bar for the rubric score on sample 1, archive/PLAN-2026-10-16.md section 10, set by the founder for this
 # phase. Samples 2 and 3 have no rubric, so rlm.grade.grade writes their recall as the score
 # and the same bar reads as recall at or above 85.
 RUBRIC_BAR = 85

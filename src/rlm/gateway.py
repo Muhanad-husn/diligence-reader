@@ -194,7 +194,7 @@ CUT_OFF = "length"
 # same answer.
 MAX_DRAWS = 2
 
-# The total ceiling and the per phase caps, from PLAN.md section 6. Phase 5 carries $1 borrowed
+# The total ceiling and the per phase caps, from archive/PLAN-2026-10-16.md section 6. Phase 5 carries $1 borrowed
 # from the reserve on 2026-09-09 to rewrite the three gate samples' reports, whose artefacts were
 # lost with PR #119's worktree; the reason is written at the head of LEDGER.md. Phase 8 carries
 # $3 from the reserve on 2026-10-04 and $6 more on 2026-10-05 for #160, whose two rankers are

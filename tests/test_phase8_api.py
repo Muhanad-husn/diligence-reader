@@ -608,7 +608,7 @@ def state(stage, status="running", code=None, noted=0, dollars=0.0, estimate=0.0
         "dollars": dollars,
         "estimate": estimate,
         "recall": recall,
-        "version": "0.8.0",
+        "version": "0.9.0",
     }
 
 

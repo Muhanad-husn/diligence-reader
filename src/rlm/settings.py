@@ -43,7 +43,7 @@ TASK_NAMES = {"notes": "notes", "group": "group step", "writer": "writer"}
 # The ways the report is built that run the tree, and so the group step.
 TREE_MODES = ("tree", "both", "both-tree-first")
 
-# The OpenRouter models a person is offered: the five of PLAN.md and Sonnet 5.5. Any other id
+# The OpenRouter models a person is offered: the five of archive/PLAN-2026-10-16.md and Sonnet 5.5. Any other id
 # OpenRouter lists may be typed in.
 OPEN_CHOICES = (
     "z-ai/glm-5.3-flash",
