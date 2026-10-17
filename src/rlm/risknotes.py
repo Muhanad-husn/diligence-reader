@@ -127,12 +127,38 @@ Each line of the contract starts with its number, as L<n>: . For each term give:
 
 Point at the lines; the reader copies the words from there, so write no quotes. Also give what: one sentence saying what the document is.
 
+Also give paragraph: the short paragraph a buy-side analyst writes on this agreement for the report: what the agreement is, what the sale of the company does to it, the money with its figures as the contract writes them, what survives closing, and what is missing from the copy.
+
+And give questions: the numbers of the buyer's questions this agreement bears on, from this list:
+{questions}
+
 Answer with one JSON object and nothing else:
-{"what": "...", "items": [{"line": 12, "end_line": 14, "tier": "high", "amount": "$1,000,000", "kind": "Debt and security", "finding": "..."}]}"""
+{"what": "...", "paragraph": "...", "questions": [1, 2], "items": [{"line": 12, "end_line": 14, "tier": "high", "amount": "$1,000,000", "kind": "Debt and security", "finding": "..."}]}"""
+
+# The buyer's questions an agreement is tagged with, each with what makes an agreement bear on
+# it. The report is written one section per question.
+QUESTIONS = (
+    "What does the deal itself set off?",
+    "What money do we take on, and when is it due?",
+    "What are we on the hook for beyond the debt?",
+    "What ties our hands after closing?",
+    "What is missing from the room?",
+)
+QUESTION_TAGS = "\n".join(f"{number}. {question} {why}" for number, (question, why) in enumerate(zip(QUESTIONS, (
+    "The agreement names a deal trigger: a change of control, a consent, an acceleration, a payment or a right "
+    "that the sale of the company sets off.",
+    "The agreement carries debt or another sum the buyer takes on, with when it is due.",
+    "The agreement puts the buyer on the hook beyond the debt: a guarantee, an indemnity, a contingent or "
+    "uncapped liability.",
+    "The agreement carries a lasting commitment that binds the buyer after closing: a restrictive covenant, an "
+    "exclusivity, a non-compete, a consent right, a long term or a payment that runs on.",
+    "The room's copy is incomplete: unsigned, blank, a draft, or it relies on a schedule, exhibit or agreement "
+    "that is not in it.",
+)), start=1))
 
 # The acquisition checklist is the list of what to cover, so the categories come from one
 # written source and not from what any one room was found to miss.
-SYSTEM = SYSTEM_TEMPLATE.replace("{checklist}", checklist_text())
+SYSTEM = SYSTEM_TEMPLATE.replace("{checklist}", checklist_text()).replace("{questions}", QUESTION_TAGS)
 
 REASK = """These items name a line outside the contract, which runs from L1 to L{last}:
 {listed}
@@ -331,8 +357,19 @@ def build_item(doc: str, lines: list[str], raw: dict) -> dict:
     return {**found, "anchor": anchor(doc, line), "quote": quote_of(lines, line, end_line), "unanchored": False}
 
 
+def as_questions(value) -> list[int]:
+    """The question numbers a reply gave, 1 to 5, each once and in order; anything else left out."""
+    found = set()
+    for entry in value if isinstance(value, list) else []:
+        number = as_line(entry)
+        if number is not None and 1 <= number <= len(QUESTIONS):
+            found.add(number)
+    return sorted(found)
+
+
 def parse_reply(text: str) -> dict:
-    """The reply's JSON object. Raises ValueError when it is not one."""
+    """The reply's JSON object: what, items, and the paragraph and questions where the reply has
+    them. Raises ValueError when it is not one."""
     data = json.loads(text)
     if not isinstance(data, dict):
         raise ValueError("the reply is not a JSON object")
@@ -341,7 +378,10 @@ def parse_reply(text: str) -> dict:
         items = []
     if not isinstance(items, list):
         raise ValueError("the reply's items is not a list")
-    return {"what": data.get("what"), "items": [entry for entry in items if isinstance(entry, dict)]}
+    paragraph = data.get("paragraph")
+    return {"what": data.get("what"), "items": [entry for entry in items if isinstance(entry, dict)],
+            "paragraph": paragraph.strip() if isinstance(paragraph, str) and paragraph.strip() else None,
+            "questions": as_questions(data.get("questions"))}
 
 
 class Usage:
@@ -387,8 +427,9 @@ def ask(gateway, model: str, effort: str, messages: list[dict], usage: Usage, ba
 
 
 def ask_part(doc: str, lines: list[str], first: int, last: int, gateway, batch, model: str,
-             effort: str, usage: Usage) -> tuple[str | None, list[dict]]:
-    """One part's call, and the re-ask of its items whose line is outside the document."""
+             effort: str, usage: Usage) -> tuple[dict, list[dict]]:
+    """One part's call, and the re-ask of its items whose line is outside the document: the
+    reply's what, paragraph and questions, and its items."""
     messages = [{"role": "system", "content": SYSTEM},
                 {"role": "user", "content": user_message(doc, lines, first, last)}]
     reply = ask(gateway, model, effort, messages, usage, batch)
@@ -406,7 +447,7 @@ def ask_part(doc: str, lines: list[str], first: int, last: int, gateway, batch, 
         for index, raw in zip(bad, again):
             if in_document(raw, len(lines)):
                 items[index] = raw
-    return reply["what"], items
+    return {key: reply[key] for key in ("what", "paragraph", "questions")}, items
 
 
 # A part whose call fails is asked this many times in all.
@@ -414,14 +455,14 @@ PART_TRIES = 2
 
 
 def ask_part_again(doc: str, lines: list[str], first: int, last: int, gateway, batch, model: str,
-                   effort: str, usage: Usage) -> tuple[str | None, list[dict] | None, str | None]:
-    """One part's call, asked once more where it fails: its what and items, or None and the
-    reason the last try failed."""
+                   effort: str, usage: Usage) -> tuple[dict | None, list[dict] | None, str | None]:
+    """One part's call, asked once more where it fails: its what, paragraph and questions and its
+    items, or None and the reason the last try failed."""
     reason = None
     for _ in range(PART_TRIES):
         try:
-            what, raw_items = ask_part(doc, lines, first, last, gateway, batch, model, effort, usage)
-            return what, raw_items, None
+            head, raw_items = ask_part(doc, lines, first, last, gateway, batch, model, effort, usage)
+            return head, raw_items, None
         except NoReply as exc:
             reason = ("the reply was cut off at its cap" if exc.cut_off else "no reply") + f": {exc}"
         except ValueError as exc:
@@ -435,25 +476,32 @@ def ask_part_again(doc: str, lines: list[str], first: int, last: int, gateway, b
 
 def note_document(doc: str, lines: list[str], gateway, batch, model: str, effort: str,
                   ranges: list[tuple[int, int, int]] | None = None) -> dict:
-    """The risk note of one document: what it is, its items, the unanchored count, any error,
+    """The risk note of one document: what it is, its paragraph and the questions it bears on
+    (each part's paragraph joined, its questions together), its items, the unanchored count, any error,
     the parts that failed twice, the document's estimated tokens and the usage. ranges is the
     document's plan_parts, made here when not given."""
     usage = Usage()
     started = time.monotonic()
     whats: list[str] = []
+    paragraphs: list[str] = []
+    questions: set[int] = set()
     items: list[dict] = []
     errors: list[str] = []
     failed: list[list[int]] = []
     if ranges is None:
         ranges = plan_parts(doc, lines, gateway, model)
     for first, last, _ in ranges:
-        what, raw_items, reason = ask_part_again(doc, lines, first, last, gateway, batch, model, effort, usage)
+        head, raw_items, reason = ask_part_again(doc, lines, first, last, gateway, batch, model, effort, usage)
         if reason is not None:
             errors.append(f"lines {first} to {last}: {reason}")
             failed.append([first, last])
             continue
+        what = head["what"]
         if isinstance(what, str) and what.strip():
             whats.append(what.strip())
+        if head["paragraph"]:
+            paragraphs.append(head["paragraph"])
+        questions.update(head["questions"])
         items += [build_item(doc, lines, raw) for raw in raw_items]
     record = usage.record()
     if not record["seconds"]:
@@ -461,6 +509,8 @@ def note_document(doc: str, lines: list[str], gateway, batch, model: str, effort
     return {
         "doc": doc,
         "what": whats[0] if whats else None,
+        "paragraph": " ".join(paragraphs) or None,
+        "questions": sorted(questions),
         "items": items,
         "unanchored": sum(1 for found in items if found["unanchored"]),
         "error": "; ".join(errors) or None,

@@ -53,8 +53,10 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
 import sys
+import threading
 from collections import Counter
 from pathlib import Path
 
@@ -405,9 +407,17 @@ def call(gateway, model: str, effort: str, system: str, user: str, usage, batch,
         return None
     usage.add(completion, batch)
     if saved is not None and completion.text:
+        # Written aside and moved into place, so a call running beside this one with the same
+        # prompt never reads a half written reply.
         saved.parent.mkdir(parents=True, exist_ok=True)
-        saved.write_text(json.dumps({"model": model, "effort": effort, "text": completion.text},
+        aside = saved.with_name(f"{saved.stem}.{threading.get_ident()}.tmp")
+        aside.write_text(json.dumps({"model": model, "effort": effort, "text": completion.text},
                                     ensure_ascii=False), encoding="utf-8")
+        try:
+            os.replace(aside, saved)
+        except PermissionError:
+            # Windows refuses the move while a reader holds the reply another call saved first.
+            aside.unlink(missing_ok=True)
     return completion.text
 
 
@@ -608,8 +618,8 @@ def repair_entry(text: str, items: list[dict], heading: str, texts: dict[str, st
 
 
 def repair(entries: list[dict], gateway, model: str, usage, batch, texts: dict[str, str],
-           replies: Path | None = None) -> tuple[list[str], dict]:
-    """Each entry of repair_entry asked back once, in as few calls as fit, with its contract
+           replies: Path | None = None, system: str = REPAIR_SYSTEM) -> tuple[list[str], dict]:
+    """Each entry of repair_entry asked back once under system, in as few calls as fit, with its contract
     text. The sentence written back where it passes the checks, else the entry's own text; one
     sentence for each entry, in order, and the counts."""
     record = {"given": len(entries), "calls": 0, "repaired": 0, "kept_failing": 0}
@@ -617,8 +627,8 @@ def repair(entries: list[dict], gateway, model: str, usage, batch, texts: dict[s
         return [], record
     numbered = list(enumerate(entries, start=1))
     fixes: dict[int, str] = {}
-    for part, _ in cut_parts(numbered, REPAIR_SYSTEM, repair_user, repair_answer_tokens, gateway, model):
-        text = call(gateway, model, REPAIR_EFFORT, REPAIR_SYSTEM, repair_user(part), usage, batch, replies,
+    for part, _ in cut_parts(numbered, system, repair_user, repair_answer_tokens, gateway, model):
+        text = call(gateway, model, REPAIR_EFFORT, system, repair_user(part), usage, batch, replies,
                     repair_answer_tokens(part))
         record["calls"] += 1
         data = parse_json(text)

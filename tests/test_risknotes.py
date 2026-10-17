@@ -233,7 +233,8 @@ def test_the_factors_are_the_measured_ones():
 def test_a_66k_estimated_document_the_endpoint_counts_at_106k_is_split_on_the_real_count():
     lines = big_document(30, 40, 205)
     estimated = risknotes.prompt_tokens("a.txt", lines, 1, len(lines))
-    assert 65_000 <= estimated <= 67_000
+    # The system prompt asks for the paragraph and the questions too, which adds about 300 tokens.
+    assert 65_000 <= estimated <= 68_000
     # With no counter the measured factor scales the estimate, and the split follows that scaled
     # estimate against the price step.
     scaled = estimated * risknotes.INPUT_FACTOR

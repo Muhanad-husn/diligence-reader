@@ -1,0 +1,685 @@
+"""The report written in three levels: the model writes, code only checks.
+
+Every test here is free: the gateway is a fake, the ledger a temporary file, and the room and
+its notes are small synthetic files under tmp_path.
+
+Level 1 is one paragraph per agreement and the buyer questions it bears on. Level 2 is one
+section per buyer question, written from every paragraph. Level 3 is the recommendation. Code
+turns the writer's handles into real citations, checks numbers and certainty, sends a failed
+sentence or a skipped agreement back once, and lists what is still skipped. Nothing a model
+returns can delete anything.
+"""
+
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+from rlm import levels, risknotes, room
+from rlm.gateway import Completion, NoReply
+from rlm.write import RECOMMENDATION, citations
+from test_phase8_command import write_ledger
+
+HAIKU = "anthropic/claude-haiku-5-5"
+
+DOCS = {
+    "a.txt": ["CREDIT AGREEMENT", "", "The Lender makes a loan of $5,000,000 to Acme Inc.", "",
+              "A Change of Control of Acme is an Event of Default.", "",
+              "The loan is repayable on December 31, 2006."],
+    "b.txt": ["GUARANTY", "", "Acme guarantees the obligations of its subsidiary up to $2,000,000.", "",
+              "The guaranty survives the closing of any sale of Acme."],
+    "c.txt": ["LEASE", "", "Acme leases the premises at $10,000 a month.", "",
+              "Schedule A is not attached to this copy."],
+    "d.txt": ["NONDISCLOSURE AGREEMENT", "", "Each party keeps the other's information confidential."],
+}
+
+RAW = {
+    "a.txt": [{"line": 3, "end_line": 3, "tier": "medium", "amount": "$5,000,000", "kind": "Debt and security",
+               "finding": "Acme owes the Lender a loan of $5,000,000."},
+              {"line": 5, "end_line": 5, "tier": "high", "amount": None, "kind": "Change of control",
+               "finding": "A Change of Control of Acme is an Event of Default under the loan."},
+              {"line": 7, "end_line": 7, "tier": "medium", "amount": None, "kind": "Debt and security",
+               "finding": "Acme must repay the loan on December 31, 2006."}],
+    "b.txt": [{"line": 3, "end_line": 3, "tier": "high", "amount": "$2,000,000", "kind": "Indemnity",
+               "finding": "Acme guarantees its subsidiary's obligations up to $2,000,000."},
+              {"line": 5, "end_line": 5, "tier": "medium", "amount": None, "kind": "Indemnity",
+               "finding": "The guaranty survives the closing of a sale of Acme."}],
+    "c.txt": [{"line": 3, "end_line": 3, "tier": "medium", "amount": "$10,000", "kind": "Real property",
+               "finding": "Acme pays rent of $10,000 a month."},
+              {"line": 5, "end_line": 5, "tier": "low", "amount": None, "kind": "incomplete copy",
+               "finding": "Schedule A of the lease is not attached."},
+              {"line": 99, "end_line": 99, "tier": "low", "amount": None, "kind": "Real property",
+               "finding": "The lease names a landlord consent."}],
+    "d.txt": [{"line": 3, "end_line": 3, "tier": "low", "amount": None, "kind": "Confidentiality",
+               "finding": "Each party must keep the other's information confidential."}],
+}
+
+TAGS = {"a.txt": [1, 2], "b.txt": [3], "c.txt": [4, 5], "d.txt": []}
+
+# The sentence the fake writer writes for each agreement, citing it by handle alone.
+FIGURES = {"a.txt": "Acme owes the Lender a loan of $5,000,000",
+           "b.txt": "Acme guarantees its subsidiary's obligations up to $2,000,000",
+           "c.txt": "Acme pays rent of $10,000 a month",
+           "d.txt": "Each party keeps the other's information confidential"}
+
+
+def make_room(base: Path, paragraphs: dict[str, dict] | None = None) -> tuple[Path, Path]:
+    """A room of four text documents and a risknotes out_dir over them. paragraphs, when given,
+    adds a paragraph and questions to those documents' notes, as a fresh notes call writes them."""
+    room_dir = base / "room"
+    notes_dir = base / "notes"
+    room_dir.mkdir(parents=True)
+    notes_dir.mkdir(parents=True)
+    for doc, lines in DOCS.items():
+        (room_dir / doc).write_text("\n".join(lines), encoding="utf-8")
+        items = [risknotes.build_item(doc, lines, raw) for raw in RAW[doc]]
+        note = {"doc": doc, "what": f"The {lines[0].lower()} of Acme.", "items": items,
+                "unanchored": sum(1 for item in items if item["unanchored"]), "error": None}
+        note.update((paragraphs or {}).get(doc, {}))
+        (notes_dir / f"{doc}.json").write_text(json.dumps(note), encoding="utf-8")
+    return room_dir, notes_dir
+
+
+def blocks_of(user: str) -> dict[str, dict]:
+    """The agreement blocks of a writer or cover prompt: handle to document, paragraph and lines."""
+    found: dict[str, dict] = {}
+    current = None
+    for line in user.splitlines():
+        head = re.match(r"^(A\d+) \| (.+)$", line)
+        if head:
+            current = found.setdefault(head.group(1), {"doc": head.group(2), "paragraph": "", "lines": []})
+            continue
+        if current is None:
+            continue
+        if line.startswith("Paragraph: "):
+            current["paragraph"] = line[len("Paragraph: "):]
+        item = re.match(r"^L(\d+): (.*)$", line)
+        if item:
+            current["lines"].append((int(item.group(1)), item.group(2)))
+    return found
+
+
+def tagged_of(user: str) -> list[str]:
+    match = re.search(r"^Agreements tagged for this question[^:]*: (.*)$", user, re.M)
+    if not match:
+        return []
+    return re.findall(r"A\d+", match.group(1))
+
+
+def question_of(user: str) -> int:
+    return int(re.search(r"^Question (\d)", user, re.M).group(1))
+
+
+def plain(finding: str) -> str:
+    """A finding with its parenthesised amount cut, as one sentence without its stop."""
+    return re.sub(r"\s*\([^)]*\)\s*$", "", finding).rstrip(".")
+
+
+def cover_sentences(handles, blocks) -> str:
+    found = []
+    for handle in handles:
+        block = blocks.get(handle)
+        if block:
+            found.append(f"{FIGURES[block['doc']]} [{handle}].")
+    return " ".join(found)
+
+
+def strip_numbers(text: str) -> str:
+    return re.sub(r"\$?\d[\d,.]*\d|\$?\d", "", text)
+
+
+class Fake:
+    """Answers each level by its system prompt. Each handler takes the user turn and returns the
+    reply text; a handler may raise NoReply. counter, when given, counts a prompt."""
+
+    def __init__(self, counter=None, **handlers):
+        self.calls: list[dict] = []
+        self.counter = counter
+        self.handlers = {
+            "paragraph": self.paragraph, "writer": self.writer, "merge": self.merge, "cover": self.cover,
+            "cite": lambda user: json.dumps({"fixes": [{"n": int(n), "text": t} for n, t in
+                                                        re.findall(r"^(\d+)\. Sentence: (.*)$", user, re.M)]}),
+            "repair": lambda user: json.dumps({"fixes": [{"n": int(n), "text": strip_numbers(t)} for n, t in
+                                                          re.findall(r"^(\d+)\. Sentence: (.*)$", user, re.M)]}),
+            "recommend": lambda user: json.dumps({
+                "recommendation": "Hold back $5,000,000 of the price until the Lender waives the default.",
+                "most_material": "Acme owes the Lender a loan of $5,000,000 [A01 L3]."}),
+        }
+        self.handlers.update(handlers)
+
+    def step(self, system: str) -> str:
+        return {levels.PARAGRAPH_SYSTEM: "paragraph", levels.WRITER_SYSTEM: "writer",
+                levels.MERGE_SYSTEM: "merge", levels.COVER_SYSTEM: "cover", levels.CITE_SYSTEM: "cite",
+                levels.REPAIR_SYSTEM: "repair", levels.RECOMMEND_SYSTEM: "recommend"}[system]
+
+    def count_tokens(self, model, system, messages):
+        if self.counter is None:
+            return None
+        return self.counter(system, messages)
+
+    def complete(self, model, messages, max_tokens, json=True, effort=None, redraw=True):
+        system, user = messages[0]["content"], messages[-1]["content"]
+        step = self.step(system)
+        self.calls.append({"step": step, "user": user, "model": model, "max_tokens": max_tokens,
+                           "redraw": redraw, "effort": effort})
+        text = self.handlers[step](user)
+        return Completion(text=text, tokens_in=1000, tokens_out=100, seconds=0.0, model=model)
+
+    def of(self, step: str) -> list[dict]:
+        return [call for call in self.calls if call["step"] == step]
+
+    @staticmethod
+    def paragraph(user: str) -> str:
+        doc = re.search(r"^Contract: (.+)$", user, re.M).group(1)
+        return json.dumps({"paragraph": f"Paragraph for {doc}: the deal and the money it carries.",
+                           "questions": TAGS[doc]})
+
+    @staticmethod
+    def writer(user: str) -> str:
+        return cover_sentences(tagged_of(user), blocks_of(user))
+
+    @staticmethod
+    def merge(user: str) -> str:
+        return "\n\n".join(part.strip() for part in re.split(r"^Draft \d+:$", user, flags=re.M)[1:]
+                           if part.strip())
+
+    @staticmethod
+    def cover(user: str) -> str:
+        blocks = blocks_of(user)
+        return cover_sentences(list(blocks), blocks)
+
+
+def run(base: Path, gateway, *extra, paragraphs=None, yes=True) -> tuple[int, Path]:
+    room_dir, notes_dir = make_room(base, paragraphs)
+    run_dir = base / "run"
+    argv = [str(room_dir), str(run_dir), "--from-notes", str(notes_dir), "--model", HAIKU,
+            "--writer-model", HAIKU, *extra]
+    if yes:
+        argv.append("--yes")
+    code = levels.main(argv, gateway=gateway, ledger=write_ledger(base / "LEDGER.md"))
+    return code, run_dir
+
+
+def outputs(run_dir: Path) -> tuple[str, str, dict]:
+    return ((run_dir / "report.md").read_text(encoding="utf-8"),
+            (run_dir / "appendix.md").read_text(encoding="utf-8"),
+            json.loads((run_dir / "room.json").read_text(encoding="utf-8")))
+
+
+def section(report: str, heading: str) -> str:
+    return ("\n" + report).split(f"\n## {heading}\n", 1)[1].split("\n## ", 1)[0]
+
+
+def left_out_block(appendix: str) -> str:
+    return appendix.split(f"\n## {levels.LEFT_OUT_HEADING}\n", 1)[1].split("\n## ", 1)[0]
+
+
+def room_anchors(room_dir: Path) -> set[str]:
+    return {record["anchor"] for record in room.room_sections(room_dir, sorted(DOCS))}
+
+
+# ---------------------------------------------------------------- the estimate
+
+
+def test_the_estimate_is_printed_and_nothing_is_sent_without_yes(tmp_path, capsys):
+    gateway = Fake(paragraph=lambda user: (_ for _ in ()).throw(AssertionError("nothing may be sent")))
+    code, run_dir = run(tmp_path, gateway, yes=False)
+    out = capsys.readouterr().out
+    assert code == 0
+    assert gateway.calls == []
+    assert "estimate:" in out and "$" in out
+    assert "tokens in" in out
+    assert "nothing sent" in out
+    assert not (run_dir / "report.md").exists()
+
+
+# ---------------------------------------------------------------- level 1
+
+
+def test_level_one_is_skipped_for_a_note_with_a_paragraph_and_for_a_saved_paragraph(tmp_path):
+    run_dir = tmp_path / "run"
+    (run_dir / "paragraphs").mkdir(parents=True)
+    (run_dir / "paragraphs" / "b.txt.json").write_text(
+        json.dumps({"doc": "b.txt", "paragraph": "Saved paragraph of the guaranty.", "questions": [3]}),
+        encoding="utf-8")
+    gateway = Fake()
+    code, _ = run(tmp_path, gateway, paragraphs={"a.txt": {"paragraph": "Paragraph the notes call wrote.",
+                                                            "questions": [1, 2]}})
+    assert code == 0
+    asked = [re.search(r"^Contract: (.+)$", call["user"], re.M).group(1) for call in gateway.of("paragraph")]
+    assert sorted(asked) == ["c.txt", "d.txt"]
+    _, appendix, record = outputs(run_dir)
+    assert "Paragraph the notes call wrote." in appendix
+    assert "Saved paragraph of the guaranty." in appendix
+    assert record["paragraphs"]["a.txt"]["questions"] == [1, 2]
+    assert json.loads((run_dir / "paragraphs" / "c.txt.json").read_text(encoding="utf-8"))["questions"] == [4, 5]
+
+    # A second run over the same run_dir makes no paragraph call at all.
+    again = Fake()
+    code = levels.main([str(tmp_path / "room"), str(run_dir), "--from-notes", str(tmp_path / "notes"),
+                        "--model", HAIKU, "--writer-model", HAIKU, "--yes"],
+                       gateway=again, ledger=write_ledger(tmp_path / "LEDGER2.md"))
+    assert code == 0
+    assert again.of("paragraph") == []
+
+
+def test_a_paragraph_prompt_carries_the_notes_what_findings_amounts_and_quotes(tmp_path):
+    gateway = Fake()
+    run(tmp_path, gateway)
+    user = next(call["user"] for call in gateway.of("paragraph") if "Contract: a.txt" in call["user"])
+    assert "The credit agreement of Acme." in user
+    assert "Acme owes the Lender a loan of $5,000,000." in user
+    assert "The Lender makes a loan of $5,000,000 to Acme Inc." in user
+
+
+def test_an_unparseable_paragraph_reply_loses_nothing(tmp_path):
+    gateway = Fake(paragraph=lambda user: "not json at all")
+    code, run_dir = run(tmp_path, gateway)
+    assert code == 0
+    report, appendix, record = outputs(run_dir)
+    for doc in DOCS:
+        assert f"### " in appendix and doc in appendix
+    assert record["counter"]["lost"] == 0
+    assert record["failures"]["paragraphs_failed"] == len(DOCS)
+    # A failed paragraph is not saved, so a rerun asks again.
+    assert not (run_dir / "paragraphs" / "a.txt.json").exists()
+
+
+# ---------------------------------------------------------------- level 2
+
+
+def test_the_writer_receives_every_paragraph_and_every_item(tmp_path):
+    gateway = Fake()
+    code, _ = run(tmp_path, gateway)
+    assert code == 0
+    writers = gateway.of("writer")
+    assert sorted(question_of(call["user"]) for call in writers) == [1, 2, 3, 4, 5]
+    for call in writers:
+        blocks = blocks_of(call["user"])
+        assert [block["doc"] for block in blocks.values()] == sorted(DOCS)
+        for doc in DOCS:
+            assert f"Paragraph for {doc}" in call["user"]
+        assert not re.search(r"^L\d+:", call["user"], re.M)
+        assert "Acme owes the Lender a loan of $5,000,000" not in call["user"]
+    first = next(call for call in writers if question_of(call["user"]) == 2)
+    assert tagged_of(first["user"]) == ["A01"]
+
+
+def test_handles_become_the_repository_citations(tmp_path):
+    gateway = Fake()
+    code, run_dir = run(tmp_path, gateway)
+    assert code == 0
+    report, _, record = outputs(run_dir)
+    assert not re.search(r"\[A\d+", report)
+    anchors = room_anchors(tmp_path / "room")
+    body = section(report, levels.QUESTIONS[1])
+    found = citations(body)
+    assert found
+    for doc, anchor in found:
+        assert anchor in anchors
+    assert ("a.txt", "a.txt#l3") in found
+    assert record["sections"]["2"]["cited"] == ["A01"]
+
+
+def test_an_unknown_handle_is_asked_once_then_stands_uncited_and_counted(tmp_path):
+    def writer(user):
+        return Fake.writer(user) + " The room also holds a side letter [A99 L4]."
+    gateway = Fake(writer=writer)
+    code, run_dir = run(tmp_path, gateway, "--questions", "2")
+    assert code == 0
+    report, _, record = outputs(run_dir)
+    assert len(gateway.of("cite")) == 1
+    assert "side letter" in gateway.of("cite")[0]["user"]
+    assert "The room also holds a side letter." in section(report, levels.QUESTIONS[1])
+    assert record["failures"]["uncited"] == 1
+
+
+def test_an_unknown_line_is_a_citation_failure_and_a_good_fix_is_kept(tmp_path):
+    def writer(user):
+        return "Acme owes the Lender a loan of $5,000,000 [A01 L400]."
+    def cite(user):
+        return json.dumps({"fixes": [{"n": 1, "text": "Acme owes the Lender a loan of $5,000,000 [A01 L3]."}]})
+    gateway = Fake(writer=writer, cite=cite)
+    code, run_dir = run(tmp_path, gateway, "--questions", "2")
+    assert code == 0
+    report, _, record = outputs(run_dir)
+    assert "[a.txt | a.txt#l3]" in section(report, levels.QUESTIONS[1])
+    assert record["failures"]["uncited"] == 0
+    assert record["sections"]["2"]["cite_fixed"] == 1
+
+
+def test_a_wrong_number_is_sent_back_once_with_the_contract_text(tmp_path):
+    def writer(user):
+        return "The Lender lent Acme 987654321 dollars [A01 L3]."
+    gateway = Fake(writer=writer)
+    code, run_dir = run(tmp_path, gateway, "--questions", "2")
+    assert code == 0
+    repairs = gateway.of("repair")
+    assert len(repairs) == 1
+    assert "The Lender makes a loan of $5,000,000 to Acme Inc." in repairs[0]["user"]
+    report, _, record = outputs(run_dir)
+    assert "987654321" not in report
+    assert record["failures"]["kept_failing"] == 0
+    assert record["sections"]["2"]["repaired"] == 1
+
+
+def test_a_sentence_still_failing_after_its_one_repair_stands_and_is_counted(tmp_path):
+    def writer(user):
+        return "The Lender lent Acme 987654321 dollars [A01 L3]."
+    gateway = Fake(writer=writer, repair=lambda user: json.dumps({"fixes": [{"n": 1, "text": "It is 987654321."}]}))
+    code, run_dir = run(tmp_path, gateway, "--questions", "2")
+    assert code == 0
+    report, _, record = outputs(run_dir)
+    assert len(gateway.of("repair")) == 1
+    assert "The Lender lent Acme 987654321 dollars [a.txt | a.txt#l3]." in report
+    assert record["failures"]["kept_failing"] == 1
+
+
+def test_a_tagged_agreement_the_writer_skips_is_asked_once_with_its_paragraph(tmp_path):
+    def writer(user):
+        return "Acme owes nothing more here." if question_of(user) == 3 else Fake.writer(user)
+    gateway = Fake(writer=writer, cover=lambda user: "")
+    code, run_dir = run(tmp_path, gateway)
+    assert code == 0
+    covers = [call for call in gateway.of("cover") if question_of(call["user"]) == 3]
+    assert len(covers) == 1
+    assert "Paragraph for b.txt" in covers[0]["user"]
+    assert list(blocks_of(covers[0]["user"])) == ["A02"]
+    report, appendix, record = outputs(run_dir)
+    left = left_out_block(appendix)
+    assert "b.txt" in left
+    assert any(entry["handle"] == "A02" and 3 in entry["questions"] for entry in record["left_out"])
+    assert record["sections"]["3"]["coverage_reasked"] == ["A02"]
+
+
+def test_a_cover_reply_that_writes_the_agreement_puts_it_in_the_report(tmp_path):
+    def writer(user):
+        return "Acme owes nothing more here." if question_of(user) == 3 else Fake.writer(user)
+    gateway = Fake(writer=writer)
+    code, run_dir = run(tmp_path, gateway)
+    assert code == 0
+    report, appendix, record = outputs(run_dir)
+    assert "[b.txt | b.txt#l3]" in section(report, levels.QUESTIONS[2])
+    assert not any(entry["handle"] == "A02" and 3 in entry["questions"] for entry in record["left_out"])
+    # The writer's own sentence is kept: the cover adds and never replaces.
+    assert "Acme owes nothing more here." in section(report, levels.QUESTIONS[2])
+
+
+def test_an_agreement_no_section_cites_is_listed_in_left_out(tmp_path):
+    gateway = Fake()
+    code, run_dir = run(tmp_path, gateway)
+    assert code == 0
+    _, appendix, record = outputs(run_dir)
+    # d.txt is tagged for no question and no writer cites it.
+    assert "d.txt" in left_out_block(appendix)
+    assert any(entry["handle"] == "A04" and entry["questions"] == [] for entry in record["left_out"])
+
+
+# ---------------------------------------------------------------- large rooms
+
+
+def test_writer_groups_keep_every_agreement_once_in_order_under_the_budget():
+    gateway = Fake(counter=lambda system, messages: (len(system) + sum(len(m["content"]) for m in messages)) // 4)
+    blocks = [(f"A{n:02d}", f"A{n:02d} | doc{n}.txt\nParagraph: " + "word " * (50 + 13 * n)) for n in range(1, 21)]
+    budget = 1200
+    groups = levels.writer_groups(2, ["A03", "A07"], blocks, gateway, HAIKU, budget)
+    assert len(groups) > 1
+    handles = [handle for group, _ in groups for handle in group]
+    assert handles == [handle for handle, _ in blocks]
+    for group, tokens in groups:
+        assert tokens <= budget
+        assert tokens == gateway.count_tokens(HAIKU, levels.WRITER_SYSTEM, [
+            {"role": "user", "content": levels.writer_user(2, ["A03", "A07"], [b for b in blocks if b[0] in group])}])
+
+
+def test_a_room_over_the_budget_is_written_by_groups_then_merged(tmp_path, monkeypatch):
+    counter = lambda system, messages: (len(system) + sum(len(m["content"]) for m in messages)) // 4
+    monkeypatch.setattr(levels, "GROUP_BUDGET", counter(levels.WRITER_SYSTEM, [{"content": ""}]) + 60)
+    gateway = Fake(counter=counter)
+    code, run_dir = run(tmp_path, gateway, "--questions", "2")
+    assert code == 0
+    writers = gateway.of("writer")
+    assert len(writers) > 1
+    seen = [handle for call in writers for handle in blocks_of(call["user"])]
+    assert sorted(seen) == ["A01", "A02", "A03", "A04"] and len(seen) == 4
+    for call in writers:
+        assert counter(levels.WRITER_SYSTEM, [{"content": call["user"]}]) <= levels.GROUP_BUDGET
+    merges = gateway.of("merge")
+    assert len(merges) == 1
+    report, _, record = outputs(run_dir)
+    assert "[a.txt | a.txt#l3]" in section(report, levels.QUESTIONS[1])
+    assert record["sections"]["2"]["groups"] == len(writers)
+
+
+# ---------------------------------------------------------------- nothing is deleted
+
+
+def test_no_reply_anywhere_loses_nothing(tmp_path):
+    def none(user):
+        raise NoReply("no reply", tokens_in=10, tokens_out=0, seconds=0.1)
+    gateway = Fake(paragraph=none, writer=none, merge=none, cover=none, cite=none, repair=none, recommend=none)
+    code, run_dir = run(tmp_path, gateway)
+    assert code == 0
+    report, appendix, record = outputs(run_dir)
+    assert record["counter"]["lost"] == 0
+    for doc, raws in RAW.items():
+        for raw in raws:
+            assert appendix.count(raw["finding"].rstrip(".")) == 1, raw["finding"]
+    assert {entry["handle"] for entry in record["left_out"]} == {"A01", "A02", "A03", "A04"}
+
+
+def test_every_note_item_is_in_the_appendix_exactly_once_with_its_quote(tmp_path):
+    gateway = Fake()
+    code, run_dir = run(tmp_path, gateway)
+    assert code == 0
+    _, appendix, record = outputs(run_dir)
+    for doc, raws in RAW.items():
+        for raw in raws:
+            assert appendix.count(raw["finding"].rstrip(".")) == 1, raw["finding"]
+            if raw["line"] <= len(DOCS[doc]):
+                assert f'"{DOCS[doc][raw["line"] - 1]}"' in appendix
+    assert record["counter"] == {**record["counter"], "items": 9, "placed_appendix": 9, "lost": 0}
+    assert "c.txt" in appendix.split(f"## {levels.REQUEST_HEADING}", 1)[1]
+
+
+def test_every_call_has_the_full_reply_cap_and_redraw_off(tmp_path):
+    gateway = Fake()
+    run(tmp_path, gateway)
+    assert gateway.calls
+    for call in gateway.calls:
+        assert call["max_tokens"] == risknotes.MAX_TOKENS
+        assert call["redraw"] is False
+
+
+# ---------------------------------------------------------------- level 3
+
+
+def test_the_recommendation_line_heads_the_report(tmp_path):
+    gateway = Fake()
+    code, run_dir = run(tmp_path, gateway)
+    assert code == 0
+    report, _, record = outputs(run_dir)
+    assert len(gateway.of("recommend")) == 1
+    recommend = gateway.of("recommend")[0]["user"]
+    for question in levels.QUESTIONS:
+        assert question in recommend
+    top = section(report, levels.SUMMARY_HEADING)
+    assert any(line.startswith(f"{RECOMMENDATION} Hold back $5,000,000") for line in top.splitlines())
+    assert "[a.txt | a.txt#l3]" in top
+    headings = [line[3:] for line in report.splitlines() if line.startswith("## ")]
+    assert headings == [levels.SUMMARY_HEADING, *levels.QUESTIONS]
+    assert record["recommendation"] is True
+
+
+def test_questions_two_runs_only_question_two_and_no_level_three(tmp_path):
+    gateway = Fake()
+    code, run_dir = run(tmp_path, gateway, "--questions", "2")
+    assert code == 0
+    assert [question_of(call["user"]) for call in gateway.of("writer")] == [2]
+    assert gateway.of("recommend") == []
+    report, _, record = outputs(run_dir)
+    headings = [line[3:] for line in report.splitlines() if line.startswith("## ")]
+    assert headings == [levels.QUESTIONS[1]]
+    assert RECOMMENDATION not in report
+    assert record["questions"] == [2]
+
+
+# ---------------------------------------------------------------- the notes call
+
+
+def test_risknotes_keeps_a_paragraph_and_questions_when_the_reply_has_them():
+    reply = risknotes.parse_reply(json.dumps({"what": "A loan.", "paragraph": "A loan the sale defaults.",
+                                              "questions": [1, 2], "items": []}))
+    assert reply["paragraph"] == "A loan the sale defaults."
+    assert reply["questions"] == [1, 2]
+    old = risknotes.parse_reply(json.dumps({"what": "A loan.", "items": []}))
+    assert old["what"] == "A loan."
+    assert old.get("paragraph") is None
+
+
+def test_a_fresh_note_carries_its_paragraph_and_questions():
+    class One:
+        def count_tokens(self, model, system, messages):
+            return 100
+
+        def complete(self, model, messages, max_tokens, json=True, effort=None, redraw=True):
+            return Completion(text=__import__("json").dumps(
+                {"what": "A loan.", "paragraph": "A loan the sale defaults.", "questions": [1, "2", 9],
+                 "items": [{"line": 1, "end_line": 1, "tier": "high", "amount": None, "kind": "Debt",
+                            "finding": "A loan."}]}), tokens_in=10, tokens_out=10, seconds=0.0, model=model)
+
+    note = risknotes.note_document("a.txt", ["A loan of $5."], One(), None, HAIKU, "low")
+    assert note["paragraph"] == "A loan the sale defaults."
+    assert note["questions"] == [1, 2]
+    assert "paragraph" in risknotes.SYSTEM and "questions" in risknotes.SYSTEM
+
+
+def test_old_notes_without_paragraph_fields_still_load(tmp_path):
+    _, notes_dir = make_room(tmp_path)
+    notes = levels.load(notes_dir)
+    assert [note["doc"] for note in notes] == sorted(DOCS)
+    assert all(levels.note_paragraph(note) is None for note in notes)
+
+
+# ---------------------------------------------------------------- the writer reads paragraphs
+
+
+def test_no_writer_merge_or_cover_prompt_holds_item_lines(tmp_path, monkeypatch):
+    counter = lambda system, messages: (len(system) + sum(len(m["content"]) for m in messages)) // 4
+    monkeypatch.setattr(levels, "GROUP_BUDGET", counter(levels.WRITER_SYSTEM, [{"content": ""}]) + 60)
+    def writer(user):
+        return "Acme owes nothing more here." if question_of(user) == 3 else Fake.writer(user)
+    gateway = Fake(counter=counter, writer=writer)
+    code, _ = run(tmp_path, gateway)
+    assert code == 0
+    for step in ("writer", "merge", "cover"):
+        assert gateway.of(step), step
+        for call in gateway.of(step):
+            assert not re.search(r"^(L\d+|No line):", call["user"], re.M), step
+
+
+def test_a_seventy_agreement_room_under_the_budget_is_one_writer_call_per_question(tmp_path):
+    room_dir, notes_dir = tmp_path / "room", tmp_path / "notes"
+    room_dir.mkdir()
+    notes_dir.mkdir()
+    for n in range(1, 71):
+        doc = f"doc{n:02d}.txt"
+        lines = [f"AGREEMENT {n}", "", f"Acme owes party {n} the sum of ${n},000.", "",
+                 "This agreement binds Acme after closing. " * 30]
+        (room_dir / doc).write_text("\n".join(lines), encoding="utf-8")
+        items = [risknotes.build_item(doc, lines, {"line": 3, "end_line": 3, "tier": "high", "amount": f"${n},000",
+                                                   "kind": "Debt", "finding": f"Acme owes party {n} ${n},000."}),
+                 risknotes.build_item(doc, lines, {"line": 5, "end_line": 5, "tier": "medium", "amount": None,
+                                                   "kind": "Covenant", "finding": "The agreement binds Acme. " * 20})]
+        note = {"doc": doc, "what": f"Agreement {n}.", "items": items, "unanchored": 0, "error": None,
+                "paragraph": f"Agreement {n} has Acme owe party {n} ${n},000 that the sale does not touch. " * 12,
+                "questions": [2] if n % 3 else [2, 4]}
+        (notes_dir / f"{doc}.json").write_text(json.dumps(note), encoding="utf-8")
+    counter = lambda system, messages: (len(system) + sum(len(m["content"]) for m in messages)) // 4
+    gateway = Fake(counter=counter, writer=lambda user: " ".join(
+        f"The agreement is in the room [{handle}]." for handle in tagged_of(user)))
+    code = levels.main([str(room_dir), str(tmp_path / "run"), "--from-notes", str(notes_dir), "--model", HAIKU,
+                        "--writer-model", HAIKU, "--yes"], gateway=gateway, ledger=write_ledger(tmp_path / "L.md"))
+    assert code == 0
+    writers = gateway.of("writer")
+    assert sorted(question_of(call["user"]) for call in writers) == [1, 2, 3, 4, 5]
+    assert gateway.of("merge") == []
+    for call in writers:
+        assert len(blocks_of(call["user"])) == 70
+        tokens = counter(levels.WRITER_SYSTEM, [{"content": call["user"]}])
+        assert 10_000 <= tokens <= 25_000, tokens
+
+
+def test_a_handle_alone_resolves_to_the_section_carrying_the_sentence_figures(tmp_path):
+    def writer(user):
+        return ("The loan is repayable on December 31, 2006 [A01]. Acme owes the Lender $5,000,000 [A01]. "
+                "A sale of Acme is a default under the loan [A01]. The loan is 987654321 dollars [A01].")
+    gateway = Fake(writer=writer, repair=lambda user: json.dumps({"fixes": []}))
+    code, run_dir = run(tmp_path, gateway, "--questions", "2")
+    assert code == 0
+    report, _, record = outputs(run_dir)
+    body = section(report, levels.QUESTIONS[1])
+    assert "The loan is repayable on December 31, 2006 [a.txt | a.txt#l7]." in body
+    assert "Acme owes the Lender $5,000,000 [a.txt | a.txt#l3]." in body
+    # No figure: one citation, the section of the document's first high item.
+    assert "A sale of Acme is a default under the loan [a.txt | a.txt#l5]." in body
+    # A figure no section carries: the same one citation, and the repair is asked once.
+    assert "The loan is 987654321 dollars [a.txt | a.txt#l5]." in body
+    assert len(gateway.of("repair")) == 1
+    assert "The Lender makes a loan of $5,000,000 to Acme Inc." in gateway.of("repair")[0]["user"]
+    assert record["failures"]["kept_failing"] == 1
+
+
+def test_a_paragraph_prompt_quotes_only_high_and_medium_items(tmp_path):
+    gateway = Fake()
+    run(tmp_path, gateway)
+    user = next(call["user"] for call in gateway.of("paragraph") if "Contract: c.txt" in call["user"])
+    assert '"Acme leases the premises at $10,000 a month."' in user
+    assert "Schedule A of the lease is not attached." in user
+    assert '"Schedule A is not attached to this copy."' not in user
+
+
+# ---------------------------------------------------------------- one citation per handle
+
+
+def test_two_figures_in_two_sections_of_one_document_render_two_citations(tmp_path):
+    gateway = Fake(writer=lambda user: "Acme owes the Lender $5,000,000, repayable on December 31, 2006 [A01].")
+    code, run_dir = run(tmp_path, gateway, "--questions", "2")
+    assert code == 0
+    report, _, _ = outputs(run_dir)
+    assert ("Acme owes the Lender $5,000,000, repayable on December 31, 2006 [a.txt | a.txt#l3] "
+            "[a.txt | a.txt#l7].") in section(report, levels.QUESTIONS[1])
+
+
+def test_a_handle_with_no_figure_renders_one_citation_and_falls_back_past_high_items(tmp_path):
+    gateway = Fake(writer=lambda user: "Acme keeps a lease [A03]. Each party keeps a secret [A04]. "
+                                       "A sale of Acme is a default [A01; A03].")
+    code, run_dir = run(tmp_path, gateway, "--questions", "2")
+    assert code == 0
+    body = section(outputs(run_dir)[0], levels.QUESTIONS[1])
+    # c.txt has no high item: its first item's section.
+    assert "Acme keeps a lease [c.txt | c.txt#l3]." in body
+    assert "Each party keeps a secret [d.txt | d.txt#l3]." in body
+    assert "A sale of Acme is a default [a.txt | a.txt#l5] [c.txt | c.txt#l3]." in body
+
+
+# ---------------------------------------------------------------- the prompts
+
+
+def test_the_writer_prompt_names_the_other_questions_and_the_word_limit():
+    for question in levels.QUESTIONS:
+        assert question in levels.WRITER_SYSTEM
+    assert f"{levels.WRITER_WORDS} words" in levels.WRITER_SYSTEM
+    assert f"{levels.WRITER_WORDS} words" in levels.MERGE_SYSTEM
+    assert "only" in levels.WRITER_SYSTEM
+
+
+def test_the_repair_prompt_fixes_or_drops_a_figure_and_writes_nothing_about_what_the_text_lacks(tmp_path):
+    assert levels.REPAIR_SYSTEM != room.REPAIR_SYSTEM
+    assert "does not say" in levels.REPAIR_SYSTEM
+    assert "drop" in levels.REPAIR_SYSTEM
+    gateway = Fake(writer=lambda user: "The Lender lent Acme 987654321 dollars [A01 L3].")
+    code, _ = run(tmp_path, gateway, "--questions", "2")
+    assert code == 0
+    assert len(gateway.of("repair")) == 1
