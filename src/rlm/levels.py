@@ -21,6 +21,11 @@ and lists what is still missing.
    section from the drafts.
 3. Level 3. One call reads the sections and writes the recommendation line and the sentences on
    the most material issue. It runs only when all five questions run.
+4. The gap step. After level 3, one writer call reads the sections as written, each sentence with
+   its handles and lines, and every agreement's handle, document name and paragraph, and lists the
+   points a buyer must know before signing that the sections lack, each as a line Q2: ..., or
+   NONE. Each point's sentences are checked as a section's are; one still failing is dropped and
+   counted, the rest are added to their section as its last paragraph.
 
 Code checks only:
 - Citations. `[A07]` becomes the citations of the sections of A07's document that carry the
@@ -212,9 +217,21 @@ Use only figures the sections carry. Name a party as the sections name it. A han
 Answer with one JSON object and nothing else:
 {"recommendation": "...", "most_material": "..."}"""
 
+GAP_SYSTEM = """You are a buy-side analyst finishing a diligence report for a buyer acquiring the company whose data room this is. Below are the report's sections as written, one per buyer question, each sentence citing the agreements and lines it rests on, as [A07 L130]. After them are the room's agreements, each under its handle with its document name and the paragraph an analyst wrote on it.
+
+List only the points a buyer must know before signing that the sections do not already state, such as a consent needed to assign the agreement or for a change of control, a default, a debt amount or its maturity, a guarantee, a non-compete or an exclusivity, a severance or change of control payment. Write nothing for a point the sections already state, even in other words.
+
+For each point write one or two sentences in the sections' manner. Name a party in full the first time, with its short name in brackets as the agreement's defined names give it. Cite every sentence at its end with the handles and lines it rests on, as the sections do, as [A07 L130] or [A07]. Use only figures the paragraphs and sections carry. A handle such as A07 goes only inside a citation bracket, never in the prose.
+
+Put each point on its own line, starting with the number of the question whose section it belongs to:
+Q2: ... [A07 L130].
+
+If nothing is missing, answer with the one word NONE."""
+
 _HANDLE_GROUP = re.compile(r"\[([^\[\]]*?\bA\d+\b[^\[\]]*?)\]")
 _HANDLE = re.compile(r"\b(A\d+)\b(?:\s*,?\s*L\s?(\d+))?")
 _LIST_MARK = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)")
+_GAP_LINE = re.compile(r"^\s*(?:[-*+]\s+)?\**Q(?:uestion)?\s*(\d+)\**\s*[:.)-]\s*(.+)$", re.I)
 
 
 class LockedUsage(risknotes.Usage):
@@ -831,9 +848,7 @@ def write_section(question: int, found: list[dict], index: Room, gateway, model:
     if not lines_of_text(text):
         record["writer_failed"] = True
     paragraphs = settle(lines_of_text(text), heading, index, gateway, model, usage, batch, replies, record)
-    wanted = {handle: wanted_figures(index.by_handle[handle], found) for handle in tagged} \
-        if question in FIGURE_QUESTIONS else {}
-    wanted = {handle: found for handle, found in wanted.items() if found}
+    wanted = section_wanted(question, tagged, found, index)
 
     def block(handle: str) -> str:
         return figure_block(index.by_handle[handle], wanted[handle]) if handle in wanted else by_handle[handle]
@@ -853,6 +868,15 @@ def write_section(question: int, found: list[dict], index: Room, gateway, model:
                              answer_tokens(len(missing) + len(bare)))
             record["calls"] += 1
             paragraphs += settle(lines_of_text(text), heading, index, gateway, model, usage, batch, replies, record)
+    close_record(question, record, paragraphs, wanted)
+    return paragraphs, record
+
+
+def close_record(question: int, record: dict, paragraphs: list[list[dict]], wanted: dict[str, list[str]]) -> None:
+    """Sets a section record's cited agreements and handles in prose from its paragraphs, and for a
+    covered question the tagged agreements left out, figured and unfigured."""
+    tagged = record["tagged"]
+    if question in COVERED_QUESTIONS:
         cited = cited_handles(paragraphs)
         record["left_out"] = [handle for handle in tagged if handle not in cited]
         record["figured"] = [handle for handle in tagged if handle in wanted and handle in cited
@@ -861,7 +885,14 @@ def write_section(question: int, found: list[dict], index: Room, gateway, model:
                                and handle not in record["figured"]]
     record["cited"] = sorted(cited_handles(paragraphs))
     record["handles_in_prose"] = handles_in_prose(paragraphs)
-    return paragraphs, record
+
+
+def section_wanted(question: int, tagged: list[str], found: list[dict], index: Room) -> dict[str, list[str]]:
+    """The figures each tagged agreement of a figure question must be cited with, for those with any."""
+    if question not in FIGURE_QUESTIONS:
+        return {}
+    wanted = {handle: wanted_figures(index.by_handle[handle], found) for handle in tagged}
+    return {handle: figures_of for handle, figures_of in wanted.items() if figures_of}
 
 
 def section_text(paragraphs: list[list[dict]], question: int, notes: Endnotes) -> str:
@@ -909,6 +940,72 @@ def recommend(sections: dict[int, list[list[dict]]], index: Room, gateway, model
     record["cited"] = sorted(cited_handles(paragraphs))
     record["handles_in_prose"] = handles_in_prose(paragraphs)
     return line or None, paragraphs, record
+
+
+# ---------------------------------------------------------------- the gap step
+
+
+def line_form(sentence: dict) -> str:
+    """A sentence with each handle it cites and the lines its sections start at, as [A01 L3, L7; A03 L5]."""
+    if not sentence["items"]:
+        return sentence["text"] + "."
+    parts = []
+    for entry, (handle, _) in zip(sentence["items"], sentence["refs"]):
+        labels = list(dict.fromkeys(line_label(cite) for cite in entry["cites"]))
+        parts.append(f"{handle} {', '.join(labels)}" if labels else handle)
+    return f"{sentence['text']} [{'; '.join(parts)}]."
+
+
+def gap_user(sections: dict[int, list[list[dict]]], found: list[dict]) -> str:
+    """The gap call's user turn: each section as written under its question, then every agreement's
+    handle, document and paragraph. No item line or quote."""
+    parts = ["The report's sections:", ""]
+    for question, paragraphs in sections.items():
+        parts += [f"Question {question}: {QUESTIONS[question - 1]}", ""]
+        parts += [" ".join(line_form(sentence) for sentence in paragraph) for paragraph in paragraphs if paragraph] \
+            or ["Nothing was written for this question."]
+        parts.append("")
+    parts += ["The room's agreements:", "", "\n\n".join(agreement_block(agreement) for agreement in found)]
+    return "\n".join(parts)
+
+
+def parse_gap(text: str | None) -> list[tuple[int, str]]:
+    """The points of a gap reply as (question, sentences), one per line that starts Q2:. A reply of
+    NONE, or with no such line, holds none."""
+    found = []
+    for line in (text or "").splitlines():
+        match = _GAP_LINE.match(line)
+        if match and match.group(2).strip():
+            found.append((int(match.group(1)), match.group(2).strip()))
+    return found
+
+
+def fill_gaps(sections: dict[int, list[list[dict]]], found: list[dict], index: Room, gateway, model: str, usage,
+              batch, replies: Path | None) -> dict:
+    """One call reads the written sections and the agreements' paragraphs and names the points a
+    buyer must know that the sections lack. Each point's sentences are resolved and checked as a
+    section's are; those still uncited or failing are dropped and counted, the rest are added to
+    their question's section as its last paragraph. Returns the record."""
+    record = {"calls": 0, "cite_fixed": 0, "citation_failed": 0, "uncited": 0, "repaired": 0, "kept_failing": 0,
+              "empty": False, "added": {}, "dropped": 0}
+    text = room.call(gateway, model, WRITER_EFFORT, GAP_SYSTEM, gap_user(sections, found), usage, batch, replies)
+    record["calls"] += 1
+    points = parse_gap(text)
+    record["empty"] = not points
+    for question, words in points:
+        raw = [sentence.strip() for sentence in split_sentences(words) if sentence.strip()]
+        if question not in sections:
+            record["dropped"] += len(raw)
+            continue
+        heading = QUESTIONS[question - 1]
+        for paragraph in settle([raw], heading, index, gateway, model, usage, batch, replies, record):
+            kept = [sentence for sentence in paragraph if sentence["items"]
+                    and room.passes(heading, rendered(sentence), sentence["items"], index.texts)]
+            record["dropped"] += len(paragraph) - len(kept)
+            if kept:
+                sections[question].append(kept)
+                record["added"][str(question)] = record["added"].get(str(question), 0) + len(kept)
+    return record
 
 
 # ---------------------------------------------------------------- the appendix
@@ -1047,7 +1144,7 @@ def build(notes_dir: Path, room_dir: Path, run_dir: Path, gateway, ledger, phase
         paragraph_record = write_paragraphs(found, run_dir, gateway, model, paragraph_usage, None, workers)
     sections: dict[int, list[list[dict]]] = {}
     records: dict[int, dict] = {}
-    line, material, top = None, None, None
+    line, material, top, gap = None, None, None, None
     tokens_in, tokens_out, _ = writer_estimate(found, questions, gateway, writer_model)
     with ledger.batch(f"{room_dir.name}-levels", phase, writer_model, tokens_in, tokens_out) as batch:
         with ThreadPoolExecutor(max_workers=max(1, len(questions))) as pool:
@@ -1058,6 +1155,11 @@ def build(notes_dir: Path, room_dir: Path, run_dir: Path, gateway, ledger, phase
             records[question] = record
         if sorted(questions) == list(range(1, len(QUESTIONS) + 1)):
             line, material, top = recommend(sections, index, gateway, writer_model, writer_usage, batch, replies)
+            gap = fill_gaps(sections, found, index, gateway, writer_model, writer_usage, batch, replies)
+            for question in map(int, gap["added"]):
+                tagged = records[question]["tagged"]
+                close_record(question, records[question], sections[question],
+                             section_wanted(question, tagged, found, index))
     cited_anywhere = set().union(*(set(record["cited"]) for record in records.values())) if records else set()
     if top:
         cited_anywhere |= set(top["cited"])
@@ -1094,6 +1196,7 @@ def build(notes_dir: Path, room_dir: Path, run_dir: Path, gateway, ledger, phase
         "level_1": paragraph_record,
         "sections": {str(question): record for question, record in records.items()},
         "level_3": top,
+        "gap": gap,
         "recommendation": bool(top and top["recommendation"]),
         "left_out": left_out,
         "failures": {"paragraphs_failed": paragraph_record["failed"],
@@ -1139,7 +1242,8 @@ def placeholder(agreement: dict) -> str:
 def writer_estimate(found: list[dict], questions: list[int], gateway, model: str) -> tuple[int, int, int]:
     """The tokens in, tokens out and calls of level 2 and level 3: each question's writer groups
     counted where the route counts, a merge where there are groups, one cite, one repair and one
-    cover call, and the recommendation with its fix call where all five questions run."""
+    cover call, and where all five questions run the recommendation with its fix call and the gap
+    call with its cite and repair calls."""
     tokens_in = tokens_out = calls = 0
     for question in questions:
         tagged = [agreement["handle"] for agreement in found if question in agreement["questions"]]
@@ -1158,7 +1262,16 @@ def writer_estimate(found: list[dict], questions: list[int], gateway, model: str
         tokens_in += estimate_tokens(RECOMMEND_SYSTEM) + len(QUESTIONS) * SECTION_TOKENS + FIX_INPUT_TOKENS
         tokens_out += RECOMMEND_OUTPUT_TOKENS + FIX_OUTPUT_TOKENS
         calls += 2
+        tokens_in += gap_estimate(sum(estimate_tokens(agreement_block(agreement, placeholder(agreement))) + 1
+                                      for agreement in found))
+        tokens_out += WRITER_OUTPUT_TOKENS + 2 * FIX_OUTPUT_TOKENS
+        calls += 3
     return tokens_in, tokens_out, calls
+
+
+def gap_estimate(blocks: int) -> int:
+    """The tokens in of the gap call and its cite and repair calls, given its agreement blocks' tokens."""
+    return estimate_tokens(GAP_SYSTEM) + len(QUESTIONS) * SECTION_TOKENS + blocks + 2 * FIX_INPUT_TOKENS
 
 
 def fresh_writer_estimate(documents: int, questions: list[int]) -> tuple[int, int, int]:
@@ -1179,6 +1292,9 @@ def fresh_writer_estimate(documents: int, questions: list[int]) -> tuple[int, in
         tokens_in += len(QUESTIONS) * SECTION_TOKENS + FIX_INPUT_TOKENS
         tokens_out += RECOMMEND_OUTPUT_TOKENS + FIX_OUTPUT_TOKENS
         calls += 2
+        tokens_in += math.ceil(gap_estimate(documents * (estimate_tokens(block) + 1)) * risknotes.INPUT_FACTOR)
+        tokens_out += WRITER_OUTPUT_TOKENS + 2 * FIX_OUTPUT_TOKENS
+        calls += 3
     return tokens_in, tokens_out, calls
 
 

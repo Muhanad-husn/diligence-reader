@@ -102,6 +102,8 @@ class ReplayGateway:
         elif system == levels.COVER_SYSTEM:
             handles = list(blocks_of(user))
             text = " ".join(sentences(handles[::2], blocks_of(user)))
+        elif system == getattr(levels, "GAP_SYSTEM", None):
+            text = "NONE"
         elif system in (levels.CITE_SYSTEM, levels.REPAIR_SYSTEM):
             fix = (lambda t: t) if system == levels.CITE_SYSTEM else \
                 (lambda t: re.sub(r"\$?\d[\d,.]*\d|\$?\d", "", t))

@@ -145,13 +145,15 @@ class Fake:
             "recommend": lambda user: json.dumps({
                 "recommendation": "Hold back $5,000,000 of the price until the Lender waives the default.",
                 "most_material": "Acme owes the Lender a loan of $5,000,000 [A01 L3]."}),
+            "gap": lambda user: "NONE",
         }
         self.handlers.update(handlers)
 
     def step(self, system: str) -> str:
         return {levels.PARAGRAPH_SYSTEM: "paragraph", levels.WRITER_SYSTEM: "writer",
                 levels.MERGE_SYSTEM: "merge", levels.COVER_SYSTEM: "cover", levels.CITE_SYSTEM: "cite",
-                levels.REPAIR_SYSTEM: "repair", levels.RECOMMEND_SYSTEM: "recommend"}[system]
+                levels.REPAIR_SYSTEM: "repair", levels.RECOMMEND_SYSTEM: "recommend",
+                getattr(levels, "GAP_SYSTEM", "no gap step"): "gap"}[system]
 
     def count_tokens(self, model, system, messages):
         if self.counter is None:
@@ -1113,3 +1115,119 @@ def test_a_scorer_that_cuts_the_report_at_left_out_still_gets_the_whole_body(tmp
     cut = report.split("\n## Left out", 1)[0]
     assert levels.QUESTIONS[-1] in cut
     assert re.search(r"A\d+ L\d+", raw_body(report)) is None
+
+
+# ---------------------------------------------------------------- the gap step
+
+
+GAP_SENTENCE = "Schedule A of the lease is not attached to this copy"
+
+
+def test_a_gap_reply_lands_as_the_last_paragraph_of_its_section_with_an_endnote(tmp_path):
+    gateway = Fake(gap=lambda user: f"Q2: {GAP_SENTENCE} [A03 L5].")
+    code, run_dir = run(tmp_path, gateway)
+    assert code == 0
+    gaps = gateway.of("gap")
+    assert len(gaps) == 1
+    assert gaps[0]["model"] == HAIKU and gaps[0]["effort"] == levels.WRITER_EFFORT
+    report, _, record = outputs(run_dir)
+    body = section(report, levels.QUESTIONS[1]).strip()
+    assert body.split("\n\n")[-1] == f"{GAP_SENTENCE} [A03 L5]."
+    assert re.search(re.escape(GAP_SENTENCE) + r" \[\d+\]\.$", raw_section(report, levels.QUESTIONS[1]).strip())
+    assert "A03 c.txt, lines 5" in endnotes(report).values()
+    assert "A03" in record["sections"]["2"]["cited"]
+    assert record["gap"]["calls"] >= 1
+    assert record["gap"]["added"] == {"2": 1}
+    assert record["gap"]["dropped"] == 0 and record["gap"]["empty"] is False
+    assert record["counter"]["lost"] == 0
+
+
+def test_a_none_gap_reply_changes_nothing(tmp_path):
+    gateway = Fake()
+    code, run_dir = run(tmp_path, gateway)
+    assert code == 0
+    assert len(gateway.of("gap")) == 1
+    report, _, record = outputs(run_dir)
+    assert section(report, levels.QUESTIONS[1]).strip() == "Acme owes the Lender a loan of $5,000,000 [A01 L3]."
+    assert record["gap"]["empty"] is True
+    assert record["gap"]["added"] == {} and record["gap"]["dropped"] == 0
+    assert record["sections"]["2"]["cited"] == ["A01"]
+
+
+def test_a_gap_sentence_citing_no_agreement_goes_through_the_cite_call_and_is_dropped(tmp_path):
+    gateway = Fake(gap=lambda user: "Q2: The landlord must consent to a sale of Acme [A99 L4].")
+    code, run_dir = run(tmp_path, gateway)
+    assert code == 0
+    assert any("landlord must consent" in call["user"] for call in gateway.of("cite"))
+    report, _, record = outputs(run_dir)
+    assert "landlord must consent" not in report
+    assert "A99" not in report
+    assert record["gap"]["added"] == {}
+    assert record["gap"]["dropped"] == 1
+
+
+def test_a_gap_sentence_whose_citation_is_repaired_is_printed(tmp_path):
+    def cite(user):
+        return json.dumps({"fixes": [{"n": int(n), "text": f"{GAP_SENTENCE} [A03 L5]."}
+                                     for n in re.findall(r"^(\d+)\. Sentence: ", user, re.M)]})
+    gateway = Fake(gap=lambda user: f"Q2: {GAP_SENTENCE} [A99 L4].", cite=cite)
+    code, run_dir = run(tmp_path, gateway)
+    assert code == 0
+    report, _, record = outputs(run_dir)
+    assert f"{GAP_SENTENCE} [A03 L5]." in section(report, levels.QUESTIONS[1])
+    assert "A99" not in report
+    assert record["gap"]["added"] == {"2": 1}
+
+
+def test_the_gap_prompt_holds_the_sections_and_paragraphs_and_no_appendix_lines(tmp_path):
+    gateway = Fake()
+    code, _ = run(tmp_path, gateway)
+    assert code == 0
+    user = gateway.of("gap")[0]["user"]
+    # The sections as written, each sentence with its handle and lines.
+    assert "Acme owes the Lender a loan of $5,000,000 [A01 L3]." in user
+    for question in levels.QUESTIONS:
+        assert question in user
+    # Every agreement's handle, document and paragraph.
+    blocks = blocks_of(user)
+    assert [block["doc"] for block in blocks.values()] == sorted(DOCS)
+    for doc in DOCS:
+        assert f"Paragraph for {doc}: the deal and the money it carries." in user
+    # No item line or quote of the appendix.
+    assert "[medium; Debt and security]" not in user
+    assert "The Lender makes a loan of $5,000,000 to Acme Inc." not in user
+    assert "Schedule A of the lease is not attached." not in user
+    assert "### " not in user
+
+
+def test_the_gap_call_is_replayed_from_saved_replies_at_no_cost(tmp_path):
+    gateway = Fake(gap=lambda user: f"Q2: {GAP_SENTENCE} [A03 L5].")
+    code, run_dir = run(tmp_path, gateway)
+    assert code == 0
+    first, _, _ = outputs(run_dir)
+    assert len(gateway.of("gap")) == 1
+    assert GAP_SENTENCE in first
+    again = Fake(gap=lambda user: (_ for _ in ()).throw(AssertionError("the gap call must replay")))
+    code = levels.main([str(tmp_path / "room"), str(run_dir), "--from-notes", str(tmp_path / "notes"),
+                        "--model", HAIKU, "--writer-model", HAIKU, "--yes"],
+                       gateway=again, ledger=write_ledger(tmp_path / "LEDGER2.md"))
+    assert code == 0
+    assert again.of("gap") == []
+    report, _, record = outputs(run_dir)
+    assert report == first
+    assert record["dollars"] == 0
+
+
+def test_the_writer_estimate_counts_the_gap_call():
+    found = [{"handle": "A01", "doc": "a.txt", "paragraph": "A paragraph.", "questions": [1], "names": []}]
+
+    class Counter:
+        def count_tokens(self, model, system, messages):
+            return None
+    _, _, five = levels.writer_estimate(found, [1, 2, 3, 4, 5], Counter(), HAIKU)
+    _, _, one = levels.writer_estimate(found, [1], Counter(), HAIKU)
+    # Five writer calls and three fix calls a question, the recommendation and its fix, and the
+    # gap call with its cite and repair calls.
+    assert five == 5 * 4 + 2 + 3
+    assert one == 4
+    assert levels.fresh_writer_estimate(1, [1, 2, 3, 4, 5])[2] == 5 * 4 + 2 + 3
