@@ -789,3 +789,97 @@ def test_an_uncited_and_an_unfigured_agreement_go_back_in_one_cover_call(tmp_pat
     assert record["sections"]["2"]["figure_reasked"] == ["A01"]
     assert record["sections"]["2"]["left_out"] == []
     assert record["sections"]["2"]["unfigured"] == []
+
+# ---------------------------------------------------------------- defined names and handles in prose
+
+ANI_LINE = 'Adaptive Networks, Inc., a Delaware corporation ("ANI") is the Lender.'
+
+
+def test_defined_names_pairs_a_short_name_with_the_full_name_before_it():
+    assert levels.defined_names(ANI_LINE) == [("ANI", "Adaptive Networks, Inc.")]
+    assert levels.defined_names('This is made by New Visual Corporation (the "NVC") and others.') == \
+        [("NVC", "New Visual Corporation")]
+
+
+def test_a_role_word_is_never_a_defined_name():
+    assert levels.defined_names('Acme Holdings Inc. (the "COMPANY") and Bob Lee (the "MAKER").') == []
+
+
+def test_defined_names_reads_hereinafter_and_curly_quotes_in_order_and_once():
+    text = ('Zeta Omega Partners (hereinafter referred to as "ZOP") and Blue River Capital '
+            '(\u201cBRC\u201d) agree. Zeta Omega Partners (hereinafter "ZOP") again.')
+    assert levels.defined_names(text) == [("ZOP", "Zeta Omega Partners"), ("BRC", "Blue River Capital")]
+    assert levels.defined_names("") == []
+
+
+def with_ani(monkeypatch):
+    monkeypatch.setitem(DOCS, "a.txt", DOCS["a.txt"] + ["", ANI_LINE])
+
+
+def test_a_writer_prompt_holds_the_defined_names_line_only_for_an_agreement_that_defines_one(tmp_path, monkeypatch):
+    with_ani(monkeypatch)
+    gateway = Fake()
+    code, _ = run(tmp_path, gateway)
+    assert code == 0
+    for call in gateway.of("writer"):
+        user = call["user"]
+        assert "A01 | a.txt\nParagraph: " in user
+        assert user.count("Defined names: Adaptive Networks, Inc. (ANI)") == 1
+        a01 = user.split("A01 | a.txt\n", 1)[1].split("\n\n", 1)[0]
+        assert "Defined names: Adaptive Networks, Inc. (ANI)" in a01
+        for other in ("A02 | b.txt", "A03 | c.txt", "A04 | d.txt"):
+            assert "Defined names" not in user.split(other + "\n", 1)[1].split("\n\n", 1)[0]
+
+
+def test_no_defined_names_line_in_a_room_that_defines_none(tmp_path):
+    gateway = Fake()
+    code, run_dir = run(tmp_path, gateway)
+    assert code == 0
+    assert all("Defined names" not in call["user"] for call in gateway.calls)
+    _, _, record = outputs(run_dir)
+    assert all(entry["names"] == [] for entry in record["paragraphs"].values())
+
+
+def test_room_json_paragraphs_carry_the_names(tmp_path, monkeypatch):
+    with_ani(monkeypatch)
+    code, run_dir = run(tmp_path, Fake())
+    assert code == 0
+    _, _, record = outputs(run_dir)
+    assert record["paragraphs"]["a.txt"]["names"] == [["ANI", "Adaptive Networks, Inc."]]
+    assert record["paragraphs"]["b.txt"]["names"] == []
+
+
+def test_the_agreement_block_lists_several_names_and_none_for_an_agreement_without():
+    base = {"handle": "A07", "doc": "x.txt", "paragraph": "P."}
+    assert levels.agreement_block({**base, "names": [["ANI", "Adaptive Networks, Inc."],
+                                                     ["NVC", "New Visual Corporation"]]}).endswith(
+        "\nDefined names: Adaptive Networks, Inc. (ANI); New Visual Corporation (NVC)")
+    assert "Defined names" not in levels.agreement_block({**base, "names": []})
+    assert "Defined names" not in levels.agreement_block(base)
+
+
+def test_the_writer_merge_and_cover_prompts_ask_for_the_full_name_first_and_no_handle_in_prose():
+    for system in (levels.WRITER_SYSTEM, levels.MERGE_SYSTEM, levels.COVER_SYSTEM):
+        assert "in full the first time" in system
+        assert "Adaptive Networks, Inc. (ANI)" in system
+        assert "only inside a citation bracket, never in the prose" in system
+    assert "only inside a citation bracket, never in the prose" in levels.RECOMMEND_SYSTEM
+
+
+def test_a_handle_in_the_prose_is_counted_in_its_section_and_in_failures(tmp_path):
+    def writer(user):
+        return "Acme owes the Lender a loan of $5,000,000 under A02 [A01 L3]."
+    code, run_dir = run(tmp_path, Fake(writer=writer), "--questions", "2")
+    assert code == 0
+    _, _, record = outputs(run_dir)
+    assert record["sections"]["2"]["handles_in_prose"] == 1
+    assert record["failures"]["handles_in_prose"] == 1
+
+
+def test_a_handle_only_inside_a_citation_bracket_counts_zero(tmp_path):
+    code, run_dir = run(tmp_path, Fake())
+    assert code == 0
+    _, _, record = outputs(run_dir)
+    assert all(entry["handles_in_prose"] == 0 for entry in record["sections"].values())
+    assert record["level_3"]["handles_in_prose"] == 0
+    assert record["failures"]["handles_in_prose"] == 0

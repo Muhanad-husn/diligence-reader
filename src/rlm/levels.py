@@ -12,7 +12,10 @@ and lists what is still missing.
    paragraph is saved under run_dir/paragraphs and read back on a rerun with no call.
 2. Level 2, per question. One writer call reads every agreement, each under a handle such as
    A07 with its document name and its level 1 paragraph, nothing more, and is told which
-   agreements are tagged for the question. It cites by handle alone, as [A07]. A room whose writer prompt passes
+   agreements are tagged for the question. Where the agreement defines a short name for a party,
+   as Adaptive Networks, Inc. ("ANI"), its block carries one more line, Defined names: Adaptive
+   Networks, Inc. (ANI), read from the contract's own words, and the writers name a party in full
+   the first time with its short name in brackets. It cites by handle alone, as [A07]. A room whose writer prompt passes
    GROUP_BUDGET tokens is cut into groups of agreements in document order, none over the budget
    unless one agreement alone is; each group gets a writer call and one merge call writes the
    section from the drafts.
@@ -31,6 +34,9 @@ Code checks only:
   each handle once with the lines its sections start at, as [A01 L3, L7; A03 L3]. The appendix
   keeps the full citations, and its headings, such as ### A01 doc.txt, are the key from handle
   to document.
+- Handles in prose. A handle such as A07 belongs only inside a citation bracket. The words of
+  each settled sentence are searched for one outside it; the count is kept on each section and
+  in room.json's failures as handles_in_prose. Nothing is asked back for it.
 - Numbers and certainty. A cited sentence is read with verify's checks against its cited
   sections. One that fails goes back once with its contract text (room.repair); if still failing
   it stands as written and is counted.
@@ -150,6 +156,8 @@ Keep the section to at most {words} words: the important points first, then one 
 
 Cite every sentence at its end with the handle of each agreement it rests on, as [A07], several as [A07; A12]. Use only figures the cited paragraphs carry, written as they carry them. Write no headings and no citation of another form.
 
+Name a party in full the first time the section names it, with its short name in brackets as the agreement's defined names give it, for example Adaptive Networks, Inc. (ANI), and by the short name after. A handle such as A07 goes only inside a citation bracket, never in the prose.
+
 Answer with the section's prose only, its paragraphs separated by a blank line.""".replace(
     "{questions}", "\n".join(f"{number}. {question}" for number, question in enumerate(QUESTIONS, start=1))).replace(
     "{words}", str(WRITER_WORDS))
@@ -157,6 +165,8 @@ Answer with the section's prose only, its paragraphs separated by a blank line."
 MERGE_SYSTEM = """You are a buy-side analyst finishing one section of a diligence report for a buyer acquiring the company whose data room this is. The section answers one buyer question, given at the top. The room's agreements were read in groups; below are the drafts written for each group, citing agreements by handle as [A07].
 
 Merge the drafts into one section as an analyst would: group the agreements that raise the same point across drafts, add up and quantify the money where the figures allow, put the most important points first and give the rest briefly. Keep every agreement tagged for the question, and end every sentence with the citations it rests on, written as the drafts write them. Add no figure the drafts do not carry.
+
+Name a party in full the first time the section names it, with its short name in brackets as the drafts and the agreements' defined names give it, for example Adaptive Networks, Inc. (ANI), and by the short name after. A handle such as A07 goes only inside a citation bracket, never in the prose.
 
 Answer only the question at the top, and leave a matter that belongs to another buyer question to that question's section. Keep the section to at most {words} words: the important points first, then one short closing paragraph that names the remaining agreements briefly.
 
@@ -173,6 +183,8 @@ COVER_SYSTEM = """You are a buy-side analyst writing one section of a diligence 
 
 Write the sentences that add each of these agreements to the section, in the section's manner: what the agreement does on this question and its figures. Cite every sentence at its end with the handle of the agreement it rests on, as [A07]. Use only figures the cited paragraphs and figure lines carry, written as they carry them.
 
+Name a party in full the first time the section names it, with its short name in brackets as the agreement's defined names give it, for example Adaptive Networks, Inc. (ANI), and by the short name after. A handle such as A07 goes only inside a citation bracket, never in the prose.
+
 Answer with the sentences only, as prose."""
 
 CITE_SYSTEM = """You check the citations of sentences an analyst wrote for a diligence report. Each sentence below cites an agreement handle or a line that does not exist, or cites nothing. The room's agreements are listed with their handles and documents.
@@ -188,7 +200,7 @@ Write:
 - recommendation: one line, the deal action you recommend with the one dollar figure it rests on.
 - most_material: two or three sentences naming the most material issue and quantifying it, each ending with the citations it rests on as the sections write them, as [A07].
 
-Use only figures the sections carry.
+Use only figures the sections carry. Name a party as the sections name it. A handle such as A07 goes only inside a citation bracket, never in the prose.
 
 Answer with one JSON object and nothing else:
 {"recommendation": "...", "most_material": "..."}"""
@@ -244,7 +256,7 @@ def agreements(notes: list[dict], items: list[dict]) -> list[dict]:
         by_doc.setdefault(item["doc"], []).append(item)
     return [{"handle": named[note["doc"]], "doc": note["doc"], "what": flat(note.get("what") or ""),
              "note": note, "items": by_doc.get(note["doc"], []), "paragraph": None, "questions": [],
-             "source": None} for note in notes]
+             "source": None, "names": []} for note in notes]
 
 
 # ---------------------------------------------------------------- level 1
@@ -338,10 +350,49 @@ def write_paragraphs(found: list[dict], run_dir: Path, gateway, model: str, usag
 # ---------------------------------------------------------------- level 2: prompts
 
 
+_DEFINED = re.compile(r"""\(\s*(?:the\s+|hereinafter\s+(?:referred\s+to\s+as\s+)?)?["\u201c']([A-Z][A-Z&]{1,7})["\u201d']\s*\)""")
+_WORD = re.compile(r"[A-Z][A-Za-z&]*\.?")
+_NAME_WINDOW = 160
+_HANDLE_WORD = re.compile(r"\bA\d+\b")
+
+
+def defined_names(text: str) -> list[tuple[str, str]]:
+    """The (short name, full name) pairs a contract defines, in order of first definition. In the
+    160 characters before a bracket such as ("ANI"), the nearest run of capitalised words whose
+    initials are the short name ("&" counted as "A") is the full name, so a role word such as
+    COMPANY, whose letters are no party's initials, never qualifies."""
+    found: dict[str, str] = {}
+    for match in _DEFINED.finditer(text):
+        short = match.group(1)
+        if short in found:
+            continue
+        window = " ".join(text[max(0, match.start() - _NAME_WINDOW):match.start()].split())
+        words = list(_WORD.finditer(window))
+        want = short.replace("&", "A")
+        for end in range(len(words) - 1, len(want) - 2, -1):
+            run = words[end - len(want) + 1:end + 1]
+            joined = all(re.fullmatch(r"[ ,]*", window[before.end():after.start()])
+                         for before, after in zip(run, run[1:]))
+            if joined and "".join(word.group()[0] for word in run) == want:
+                found[short] = window[run[0].start():run[-1].end()].strip(" ,")
+                break
+    return list(found.items())
+
+
 def agreement_block(agreement: dict, paragraph: str | None = None) -> str:
-    """One agreement as the writer reads it: its handle and document, and its paragraph."""
-    return (f"{agreement['handle']} | {agreement['doc']}\n"
-            f"Paragraph: {flat(paragraph if paragraph is not None else agreement['paragraph'] or '')}")
+    """One agreement as the writer reads it: its handle and document, its paragraph and, where the
+    contract defines short names, a line of them."""
+    block = (f"{agreement['handle']} | {agreement['doc']}\n"
+             f"Paragraph: {flat(paragraph if paragraph is not None else agreement['paragraph'] or '')}")
+    names = agreement.get("names")
+    if names:
+        block += "\nDefined names: " + "; ".join(f"{full} ({short})" for short, full in names)
+    return block
+
+
+def handles_in_prose(paragraphs: list[list[dict]]) -> int:
+    """The handles written in the words of the sentences, outside their citation brackets."""
+    return sum(len(_HANDLE_WORD.findall(sentence["text"])) for paragraph in paragraphs for sentence in paragraph)
 
 
 def question_head(question: int, tagged: list[str]) -> str:
@@ -698,7 +749,7 @@ def section_record() -> dict:
     return {"tagged": [], "groups": 0, "calls": 0, "writer_failed": False, "merge_failed": False,
             "cite_fixed": 0, "citation_failed": 0, "uncited": 0, "repaired": 0, "kept_failing": 0,
             "coverage_reasked": [], "figure_reasked": [], "left_out": [], "figured": [], "unfigured": [],
-            "cited": []}
+            "cited": [], "handles_in_prose": 0}
 
 
 def write_section(question: int, found: list[dict], index: Room, gateway, model: str, usage, batch,
@@ -764,6 +815,7 @@ def write_section(question: int, found: list[dict], index: Room, gateway, model:
         record["unfigured"] = [handle for handle in tagged if handle in wanted and handle in cited
                                and handle not in record["figured"]]
     record["cited"] = sorted(cited_handles(paragraphs))
+    record["handles_in_prose"] = handles_in_prose(paragraphs)
     return paragraphs, record
 
 
@@ -810,6 +862,7 @@ def recommend(sections: dict[int, list[list[dict]]], index: Room, gateway, model
     paragraphs = settle(lines_of_text(material if isinstance(material, str) else ""), SUMMARY_HEADING, index,
                         gateway, model, usage, batch, replies, record)
     record["cited"] = sorted(cited_handles(paragraphs))
+    record["handles_in_prose"] = handles_in_prose(paragraphs)
     return line or None, paragraphs, record
 
 
@@ -930,6 +983,8 @@ def build(notes_dir: Path, room_dir: Path, run_dir: Path, gateway, ledger, phase
     notes = load(notes_dir, docs)
     items, _, texts, lines_of, fixes = room.prepare(notes, room_dir)
     found = agreements(notes, items)
+    for agreement in found:
+        agreement["names"] = defined_names("\n".join(lines_of.get(agreement["doc"]) or []))
     index = Room(found, texts, lines_of)
     replies = run_dir / "replies"
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -982,7 +1037,8 @@ def build(notes_dir: Path, room_dir: Path, run_dir: Path, gateway, ledger, phase
         "items": len(items),
         "questions": questions,
         "paragraphs": {agreement["doc"]: {"handle": agreement["handle"], "paragraph": agreement["paragraph"],
-                                          "questions": agreement["questions"], "source": agreement["source"]}
+                                          "questions": agreement["questions"], "source": agreement["source"],
+                                          "names": [list(pair) for pair in agreement["names"]]}
                        for agreement in found},
         "tags": {str(question): [agreement["handle"] for agreement in found if question in agreement["questions"]]
                  for question in range(1, len(QUESTIONS) + 1)},
@@ -995,6 +1051,7 @@ def build(notes_dir: Path, room_dir: Path, run_dir: Path, gateway, ledger, phase
                      "uncited": sum(found_record["uncited"] for found_record in all_records),
                      "citation_failed": sum(found_record["citation_failed"] for found_record in all_records),
                      "kept_failing": sum(found_record["kept_failing"] for found_record in all_records),
+                     "handles_in_prose": sum(found_record["handles_in_prose"] for found_record in all_records),
                      "writer_failed": sum(1 for found_record in records.values() if found_record["writer_failed"]),
                      "merge_failed": sum(1 for found_record in records.values() if found_record["merge_failed"])},
         "fixed_by_code": fixes,
