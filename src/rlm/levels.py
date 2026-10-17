@@ -25,7 +25,15 @@ and lists what is still missing.
    its handles and lines, and every agreement's handle, document name and paragraph, and lists the
    points a buyer must know before signing that the sections lack, each as a line Q2: ..., or
    NONE. Each point's sentences are checked as a section's are; one still failing is dropped and
-   counted, the rest are added to their section as its last paragraph.
+   counted, the rest are added to their section as its last paragraph. A point for the opening
+   section is dropped and counted.
+5. The opening section. Between level 3 and the gap step, one writer call reads every agreement's
+   handle, document name and paragraph and writes what the business rests on: the agreements its
+   revenue and operations depend on, how long each runs and renews, its exclusivity and how the
+   company is paid, or NONE. Its sentences are checked as a gap point's are; one still failing is
+   dropped and counted. It is printed after the summary under BASE_HEADING, keyed 0 among the
+   sections, and is no question of the coverage or figure checks. It runs only when all five
+   questions run.
 
 Code checks only:
 - Citations. `[A07]` becomes the citations of the sections of A07's document that carry the
@@ -219,14 +227,27 @@ Answer with one JSON object and nothing else:
 
 GAP_SYSTEM = """You are a buy-side analyst finishing a diligence report for a buyer acquiring the company whose data room this is. Below are the report's sections as written, one per buyer question, each sentence citing the agreements and lines it rests on, as [A07 L130]. After them are the room's agreements, each under its handle with its document name and the paragraph an analyst wrote on it.
 
-List only the points a buyer must know before signing that the sections do not already state, such as a consent needed to assign the agreement or for a change of control, a default, a debt amount or its maturity, a guarantee, a non-compete or an exclusivity, a severance or change of control payment. Write nothing for a point the sections already state, even in other words.
+List only the points a buyer must know before signing that the sections do not already state, such as a consent needed to assign the agreement or for a change of control, a default, a debt amount or its maturity, a guarantee, a non-compete or an exclusivity, a severance or change of control payment, how long a main agreement runs and how it renews. Write nothing for a point the sections already state, even in other words.
 
-For each point write one or two sentences in the sections' manner. Name a party in full the first time, with its short name in brackets as the agreement's defined names give it. Cite every sentence at its end with the handles and lines it rests on, as the sections do, as [A07 L130] or [A07]. Use only figures the paragraphs and sections carry. A handle such as A07 goes only inside a citation bracket, never in the prose.
+For each point write one or two sentences in the sections' manner. Name a party in full the first time, with its short name in brackets as the agreement's defined names give it. Cite every sentence at its end with the handles and lines it rests on, as the sections do, as [A07 L130] or [A07]. Use only figures the paragraphs and sections carry. A handle such as A07 goes only inside a citation bracket, never in the prose. For each agreement listed under "The agreements the sections cite without their figures", the reply adds a point stating the terms and figures of it a buyer must know, such as its amounts, term, prices and percentages, unless the sections already state them.
 
 Put each point on its own line, starting with the number of the question whose section it belongs to:
 Q2: ... [A07 L130].
 
 If nothing is missing, answer with the one word NONE."""
+
+# The heading of the report's opening section, which no buyer question asks: the agreements the
+# business rests on. It is keyed 0 among the sections and is no question of the coverage checks.
+BASE_HEADING = "What does the business rest on?"
+BASE = 0
+
+BASE_SYSTEM = """You are a buy-side analyst opening a diligence report for a buyer acquiring the company whose data room this is. Below are the room's agreements, each under its handle with its document name and the paragraph an analyst wrote on it.
+
+Write the report's opening section, which answers: what does the business rest on? In one to three paragraphs, name the agreements the company's revenue and operations depend on, and for each say how long it runs and how it renews, any exclusivity it gives or takes, and how the company is paid under it. Use only facts the paragraphs carry, with their figures written as the paragraphs write them. Leave out an agreement the business does not rest on.
+
+Cite every sentence at its end with the handles and lines it rests on, as [A07 L130] or [A07]. A handle such as A07 goes only inside a citation bracket, never in the prose. Name a party in full the first time, with its short name in brackets as the agreement's defined names give it, for example Adaptive Networks, Inc. (ANI), and by the short name after. Write plain prose, its paragraphs separated by a blank line, with no headings and no lists.
+
+If no agreement is one the business rests on, answer with the one word NONE."""
 
 _HANDLE_GROUP = re.compile(r"\[([^\[\]]*?\bA\d+\b[^\[\]]*?)\]")
 _HANDLE = re.compile(r"\b(A\d+)\b(?:\s*,?\s*L\s?(\d+))?")
@@ -419,9 +440,14 @@ def handles_in_prose(paragraphs: list[list[dict]]) -> int:
     return sum(len(_HANDLE_WORD.findall(sentence["text"])) for paragraph in paragraphs for sentence in paragraph)
 
 
+def heading_of(question: int) -> str:
+    """The heading of a section: a buyer question, or for 0 the opening section's."""
+    return BASE_HEADING if question == BASE else QUESTIONS[question - 1]
+
+
 def question_head(question: int, tagged: list[str]) -> str:
     listed = ", ".join(tagged) or "none"
-    return (f"Question {question}: {QUESTIONS[question - 1]}\n\n"
+    return (f"Question {question}: {heading_of(question)}\n\n"
             f"Agreements tagged for this question, which the section must cover: {listed}")
 
 
@@ -444,7 +470,7 @@ def cover_user(question: int, written: str, blocks: list[tuple[str, str]],
                unfigured: list[tuple[str, str]] | None = None) -> str:
     """The cover call's user turn: the question, the section as written, then the agreements it
     leaves out and the agreements it names without their figures."""
-    parts = [f"Question {question}: {QUESTIONS[question - 1]}", "",
+    parts = [f"Question {question}: {heading_of(question)}", "",
              f"The section as written:\n{written.strip() or '(nothing was written)'}"]
     if blocks:
         parts += ["", "The agreements it leaves out:", "", "\n\n".join(text for _, text in blocks)]
@@ -820,7 +846,7 @@ def write_section(question: int, found: list[dict], index: Room, gateway, model:
     checked, its skipped tagged agreements asked back once and the answer added. Returns its
     paragraphs of sentences and its record."""
     record = section_record()
-    heading = QUESTIONS[question - 1]
+    heading = heading_of(question)
     tagged = [agreement["handle"] for agreement in found if question in agreement["questions"]]
     record["tagged"] = tagged
     blocks = [(agreement["handle"], agreement_block(agreement)) for agreement in found]
@@ -909,8 +935,8 @@ def section_text(paragraphs: list[list[dict]], question: int, notes: Endnotes) -
 
 def recommend_user(sections: dict[int, list[list[dict]]]) -> str:
     parts = []
-    for question, paragraphs in sections.items():
-        parts += [f"## {QUESTIONS[question - 1]}", ""]
+    for question, paragraphs in sorted(sections.items()):
+        parts += [f"## {heading_of(question)}", ""]
         parts += [" ".join(handle_form(sentence) for sentence in paragraph) for paragraph in paragraphs] or \
             ["Nothing was written for this question."]
         parts.append("")
@@ -956,17 +982,34 @@ def line_form(sentence: dict) -> str:
     return f"{sentence['text']} [{'; '.join(parts)}]."
 
 
-def gap_user(sections: dict[int, list[list[dict]]], found: list[dict]) -> str:
+def gap_user(sections: dict[int, list[list[dict]]], found: list[dict], unfigured: list[str] | None = None) -> str:
     """The gap call's user turn: each section as written under its question, then every agreement's
-    handle, document and paragraph. No item line or quote."""
+    handle, document and paragraph, then, where given, the figure blocks of the agreements the
+    sections cite without their figures. No item line or quote."""
     parts = ["The report's sections:", ""]
-    for question, paragraphs in sections.items():
-        parts += [f"Question {question}: {QUESTIONS[question - 1]}", ""]
+    for question, paragraphs in sorted(sections.items()):
+        parts += [BASE_HEADING if question == BASE else f"Question {question}: {heading_of(question)}", ""]
         parts += [" ".join(line_form(sentence) for sentence in paragraph) for paragraph in paragraphs if paragraph] \
             or ["Nothing was written for this question."]
         parts.append("")
     parts += ["The room's agreements:", "", "\n\n".join(agreement_block(agreement) for agreement in found)]
+    if unfigured:
+        parts += ["", "The agreements the sections cite without their figures:", "", "\n\n".join(unfigured)]
     return "\n".join(parts)
+
+
+def unfigured_blocks(questions: list[int], records: dict[int, dict], found: list[dict], index: Room) -> list[str]:
+    """The figure blocks of the agreements the sections cite without their figures, in question
+    order, each once, with the figures wanted by the first question that flagged it."""
+    blocks: dict[str, str] = {}
+    for question in sorted(questions):
+        flagged = [handle for handle in records[question]["unfigured"] if handle not in blocks]
+        if not flagged:
+            continue
+        wanted = section_wanted(question, records[question]["tagged"], found, index)
+        for handle in flagged:
+            blocks[handle] = figure_block(index.by_handle[handle], wanted[handle])
+    return list(blocks.values())
 
 
 def parse_gap(text: str | None) -> list[tuple[int, str]]:
@@ -981,31 +1024,68 @@ def parse_gap(text: str | None) -> list[tuple[int, str]]:
 
 
 def fill_gaps(sections: dict[int, list[list[dict]]], found: list[dict], index: Room, gateway, model: str, usage,
-              batch, replies: Path | None) -> dict:
+              batch, replies: Path | None, unfigured: list[str] | None = None) -> dict:
     """One call reads the written sections and the agreements' paragraphs and names the points a
     buyer must know that the sections lack. Each point's sentences are resolved and checked as a
     section's are; those still uncited or failing are dropped and counted, the rest are added to
     their question's section as its last paragraph. Returns the record."""
     record = {"calls": 0, "cite_fixed": 0, "citation_failed": 0, "uncited": 0, "repaired": 0, "kept_failing": 0,
-              "empty": False, "added": {}, "dropped": 0}
-    text = room.call(gateway, model, WRITER_EFFORT, GAP_SYSTEM, gap_user(sections, found), usage, batch, replies)
+              "empty": False, "added": {}, "dropped": 0, "unfigured_given": len(unfigured or [])}
+    text = room.call(gateway, model, WRITER_EFFORT, GAP_SYSTEM, gap_user(sections, found, unfigured), usage, batch, replies)
     record["calls"] += 1
     points = parse_gap(text)
     record["empty"] = not points
     for question, words in points:
         raw = [sentence.strip() for sentence in split_sentences(words) if sentence.strip()]
-        if question not in sections:
+        if question == BASE or question not in sections:
             record["dropped"] += len(raw)
             continue
-        heading = QUESTIONS[question - 1]
+        heading = heading_of(question)
         for paragraph in settle([raw], heading, index, gateway, model, usage, batch, replies, record):
-            kept = [sentence for sentence in paragraph if sentence["items"]
-                    and room.passes(heading, rendered(sentence), sentence["items"], index.texts)]
+            kept = checked_sentences(paragraph, heading, index)
             record["dropped"] += len(paragraph) - len(kept)
             if kept:
                 sections[question].append(kept)
                 record["added"][str(question)] = record["added"].get(str(question), 0) + len(kept)
     return record
+
+
+def checked_sentences(paragraph: list[dict], heading: str, index: Room) -> list[dict]:
+    """The sentences of a settled paragraph that cite an agreement and pass the checks."""
+    return [sentence for sentence in paragraph if sentence["items"]
+            and room.passes(heading, rendered(sentence), sentence["items"], index.texts)]
+
+
+# ---------------------------------------------------------------- what the business rests on
+
+
+def base_user(found: list[dict]) -> str:
+    """The base call's user turn: every agreement's handle, document and paragraph. No item line or quote."""
+    return "The room's agreements:\n\n" + "\n\n".join(agreement_block(agreement) for agreement in found)
+
+
+def write_base(found: list[dict], index: Room, gateway, model: str, usage, batch,
+               replies: Path | None) -> tuple[list[list[dict]], dict]:
+    """One call reads every agreement's paragraph and writes the opening section on the agreements
+    the business rests on, or NONE. Its sentences are resolved and checked as a gap point's are;
+    those still uncited or failing are dropped and counted. Returns the kept paragraphs and the record."""
+    record = {"calls": 0, "cite_fixed": 0, "citation_failed": 0, "uncited": 0, "repaired": 0, "kept_failing": 0,
+              "empty": False, "added": 0, "dropped": 0, "cited": [], "handles_in_prose": 0}
+    text = room.call(gateway, model, WRITER_EFFORT, BASE_SYSTEM, base_user(found), usage, batch, replies)
+    record["calls"] += 1
+    none = not text or re.fullmatch(r"\W*NONE\W*", text.strip(), re.I)
+    raws = [] if none else lines_of_text(text)
+    record["empty"] = not raws
+    paragraphs = []
+    for paragraph in settle(raws, BASE_HEADING, index, gateway, model, usage, batch, replies, record):
+        kept = checked_sentences(paragraph, BASE_HEADING, index)
+        record["dropped"] += len(paragraph) - len(kept)
+        if kept:
+            paragraphs.append(kept)
+    record["added"] = sum(len(paragraph) for paragraph in paragraphs)
+    record["cited"] = sorted(cited_handles(paragraphs))
+    record["handles_in_prose"] = handles_in_prose(paragraphs)
+    return paragraphs, record
 
 
 # ---------------------------------------------------------------- the appendix
@@ -1027,7 +1107,7 @@ def left_out_line(entry: dict, found: dict[str, dict]) -> str:
     agreement = found[entry["handle"]]
     reasons = []
     if entry["questions"]:
-        named = "; ".join(f"question {q}, {QUESTIONS[q - 1]}" for q in entry["questions"])
+        named = "; ".join(f"question {q}, {heading_of(q)}" for q in entry["questions"])
         reasons.append(f"tagged for {named}, and not cited there after one request to the writer")
     if entry.get("unfigured"):
         reasons.append(f"cited in {' and '.join(f'question {q}' for q in entry['unfigured'])} without its figures")
@@ -1065,7 +1145,8 @@ def appendix(found: list[dict], left_out: list[dict]) -> tuple[str, list[tuple[s
 
 def report(questions: list[int], sections: dict[int, list[list[dict]]], line: str | None,
            material: list[list[dict]] | None, docs: dict[str, str] | None = None) -> str:
-    """report.md: the summary, then the sections, then ## Notes with the endnotes the body used."""
+    """report.md: the summary, then the opening section where one was written, then the sections,
+    then ## Notes with the endnotes the body used."""
     notes = Endnotes(docs or {})
     parts: list[str] = []
     if material is not None:
@@ -1074,8 +1155,10 @@ def report(questions: list[int], sections: dict[int, list[list[dict]]], line: st
             parts += [line, ""]
         parts += [" ".join(short(sentence, notes) for sentence in paragraph) for paragraph in material if paragraph]
         parts.append("")
+    if sections.get(BASE):
+        parts += [f"## {BASE_HEADING}", "", section_text(sections[BASE], BASE, notes), ""]
     for question in questions:
-        parts += [f"## {QUESTIONS[question - 1]}", "", section_text(sections[question], question, notes), ""]
+        parts += [f"## {heading_of(question)}", "", section_text(sections[question], question, notes), ""]
     if notes.numbers:
         parts += [f"## {NOTES_HEADING}", "", *notes.lines(), ""]
     return "\n".join(parts).rstrip("\n") + "\n"
@@ -1144,7 +1227,7 @@ def build(notes_dir: Path, room_dir: Path, run_dir: Path, gateway, ledger, phase
         paragraph_record = write_paragraphs(found, run_dir, gateway, model, paragraph_usage, None, workers)
     sections: dict[int, list[list[dict]]] = {}
     records: dict[int, dict] = {}
-    line, material, top, gap = None, None, None, None
+    line, material, top, gap, base = None, None, None, None, None
     tokens_in, tokens_out, _ = writer_estimate(found, questions, gateway, writer_model)
     with ledger.batch(f"{room_dir.name}-levels", phase, writer_model, tokens_in, tokens_out) as batch:
         with ThreadPoolExecutor(max_workers=max(1, len(questions))) as pool:
@@ -1155,7 +1238,11 @@ def build(notes_dir: Path, room_dir: Path, run_dir: Path, gateway, ledger, phase
             records[question] = record
         if sorted(questions) == list(range(1, len(QUESTIONS) + 1)):
             line, material, top = recommend(sections, index, gateway, writer_model, writer_usage, batch, replies)
-            gap = fill_gaps(sections, found, index, gateway, writer_model, writer_usage, batch, replies)
+            opening, base = write_base(found, index, gateway, writer_model, writer_usage, batch, replies)
+            if opening:
+                sections[BASE] = opening
+            gap = fill_gaps(sections, found, index, gateway, writer_model, writer_usage, batch, replies,
+                            unfigured_blocks(questions, records, found, index))
             for question in map(int, gap["added"]):
                 tagged = records[question]["tagged"]
                 close_record(question, records[question], sections[question],
@@ -1163,6 +1250,8 @@ def build(notes_dir: Path, room_dir: Path, run_dir: Path, gateway, ledger, phase
     cited_anywhere = set().union(*(set(record["cited"]) for record in records.values())) if records else set()
     if top:
         cited_anywhere |= set(top["cited"])
+    if base:
+        cited_anywhere |= set(base["cited"])
     left_out = left_out_entries(found, records, cited_anywhere)
     body = report(questions, sections, line, material, {a["handle"]: a["doc"] for a in found})
     extra, placed = appendix(found, left_out)
@@ -1197,6 +1286,7 @@ def build(notes_dir: Path, room_dir: Path, run_dir: Path, gateway, ledger, phase
         "sections": {str(question): record for question, record in records.items()},
         "level_3": top,
         "gap": gap,
+        "base": base,
         "recommendation": bool(top and top["recommendation"]),
         "left_out": left_out,
         "failures": {"paragraphs_failed": paragraph_record["failed"],
@@ -1242,8 +1332,8 @@ def placeholder(agreement: dict) -> str:
 def writer_estimate(found: list[dict], questions: list[int], gateway, model: str) -> tuple[int, int, int]:
     """The tokens in, tokens out and calls of level 2 and level 3: each question's writer groups
     counted where the route counts, a merge where there are groups, one cite, one repair and one
-    cover call, and where all five questions run the recommendation with its fix call and the gap
-    call with its cite and repair calls."""
+    cover call, and where all five questions run the recommendation with its fix call, and the gap
+    call and the base call, each with its cite and repair calls."""
     tokens_in = tokens_out = calls = 0
     for question in questions:
         tagged = [agreement["handle"] for agreement in found if question in agreement["questions"]]
@@ -1262,16 +1352,21 @@ def writer_estimate(found: list[dict], questions: list[int], gateway, model: str
         tokens_in += estimate_tokens(RECOMMEND_SYSTEM) + len(QUESTIONS) * SECTION_TOKENS + FIX_INPUT_TOKENS
         tokens_out += RECOMMEND_OUTPUT_TOKENS + FIX_OUTPUT_TOKENS
         calls += 2
-        tokens_in += gap_estimate(sum(estimate_tokens(agreement_block(agreement, placeholder(agreement))) + 1
-                                      for agreement in found))
-        tokens_out += WRITER_OUTPUT_TOKENS + 2 * FIX_OUTPUT_TOKENS
-        calls += 3
+        block_tokens = sum(estimate_tokens(agreement_block(agreement, placeholder(agreement))) + 1 for agreement in found)
+        tokens_in += gap_estimate(block_tokens) + base_estimate(block_tokens)
+        tokens_out += 2 * (WRITER_OUTPUT_TOKENS + 2 * FIX_OUTPUT_TOKENS)
+        calls += 6
     return tokens_in, tokens_out, calls
 
 
 def gap_estimate(blocks: int) -> int:
     """The tokens in of the gap call and its cite and repair calls, given its agreement blocks' tokens."""
     return estimate_tokens(GAP_SYSTEM) + len(QUESTIONS) * SECTION_TOKENS + blocks + 2 * FIX_INPUT_TOKENS
+
+
+def base_estimate(blocks: int) -> int:
+    """The tokens in of the base call and its cite and repair calls, given its agreement blocks' tokens."""
+    return estimate_tokens(BASE_SYSTEM) + blocks + 2 * FIX_INPUT_TOKENS
 
 
 def fresh_writer_estimate(documents: int, questions: list[int]) -> tuple[int, int, int]:
@@ -1292,9 +1387,10 @@ def fresh_writer_estimate(documents: int, questions: list[int]) -> tuple[int, in
         tokens_in += len(QUESTIONS) * SECTION_TOKENS + FIX_INPUT_TOKENS
         tokens_out += RECOMMEND_OUTPUT_TOKENS + FIX_OUTPUT_TOKENS
         calls += 2
-        tokens_in += math.ceil(gap_estimate(documents * (estimate_tokens(block) + 1)) * risknotes.INPUT_FACTOR)
-        tokens_out += WRITER_OUTPUT_TOKENS + 2 * FIX_OUTPUT_TOKENS
-        calls += 3
+        block_tokens = documents * (estimate_tokens(block) + 1)
+        tokens_in += math.ceil((gap_estimate(block_tokens) + base_estimate(block_tokens)) * risknotes.INPUT_FACTOR)
+        tokens_out += 2 * (WRITER_OUTPUT_TOKENS + 2 * FIX_OUTPUT_TOKENS)
+        calls += 6
     return tokens_in, tokens_out, calls
 
 

@@ -146,6 +146,7 @@ class Fake:
                 "recommendation": "Hold back $5,000,000 of the price until the Lender waives the default.",
                 "most_material": "Acme owes the Lender a loan of $5,000,000 [A01 L3]."}),
             "gap": lambda user: "NONE",
+            "base": lambda user: "NONE",
         }
         self.handlers.update(handlers)
 
@@ -153,7 +154,8 @@ class Fake:
         return {levels.PARAGRAPH_SYSTEM: "paragraph", levels.WRITER_SYSTEM: "writer",
                 levels.MERGE_SYSTEM: "merge", levels.COVER_SYSTEM: "cover", levels.CITE_SYSTEM: "cite",
                 levels.REPAIR_SYSTEM: "repair", levels.RECOMMEND_SYSTEM: "recommend",
-                getattr(levels, "GAP_SYSTEM", "no gap step"): "gap"}[system]
+                getattr(levels, "GAP_SYSTEM", "no gap step"): "gap",
+                getattr(levels, "BASE_SYSTEM", "no base step"): "base"}[system]
 
     def count_tokens(self, model, system, messages):
         if self.counter is None:
@@ -1200,6 +1202,48 @@ def test_the_gap_prompt_holds_the_sections_and_paragraphs_and_no_appendix_lines(
     assert "### " not in user
 
 
+UNFIGURED_HEADING = "The agreements the sections cite without their figures:"
+
+
+def test_the_gap_prompt_lists_the_figure_blocks_it_is_given_and_omits_the_heading_otherwise():
+    found = [{"handle": "A01", "doc": "a.txt", "paragraph": "A paragraph.", "questions": [1], "names": []}]
+    sections = {1: [[]]}
+    plain_user = levels.gap_user(sections, found)
+    assert UNFIGURED_HEADING not in plain_user
+    assert levels.gap_user(sections, found, []) == plain_user
+    given = levels.gap_user(sections, found, ["BLOCK ONE\nFigures: $5", "BLOCK TWO\nFigures: $7"])
+    assert given.startswith(plain_user)
+    assert given.endswith(f"{UNFIGURED_HEADING}\n\nBLOCK ONE\nFigures: $5\n\nBLOCK TWO\nFigures: $7")
+
+
+def test_the_gap_system_asks_for_the_terms_of_agreements_cited_without_their_figures():
+    assert UNFIGURED_HEADING.rstrip(":") in levels.GAP_SYSTEM
+    assert "terms and figures" in levels.GAP_SYSTEM
+
+
+def test_the_gap_call_is_handed_the_figure_block_of_an_agreement_cited_without_its_figures(tmp_path):
+    gateway = Fake(writer=no_figure_for_a01, cover=lambda user: "")
+    code, run_dir = run(tmp_path, gateway)
+    assert code == 0
+    _, _, record = outputs(run_dir)
+    assert record["sections"]["2"]["unfigured"] == ["A01"]
+    assert record["gap"]["unfigured_given"] == 1
+    user = gateway.of("gap")[0]["user"]
+    assert UNFIGURED_HEADING in user
+    tail = user.split(UNFIGURED_HEADING, 1)[1]
+    assert list(blocks_of(tail)) == ["A01"]
+    assert "Figures: " in tail
+
+
+def test_the_gap_call_lists_no_figure_blocks_when_every_agreement_is_figured(tmp_path):
+    gateway = Fake()
+    code, run_dir = run(tmp_path, gateway)
+    assert code == 0
+    assert UNFIGURED_HEADING not in gateway.of("gap")[0]["user"]
+    _, _, record = outputs(run_dir)
+    assert record["gap"]["unfigured_given"] == 0
+
+
 def test_the_gap_call_is_replayed_from_saved_replies_at_no_cost(tmp_path):
     gateway = Fake(gap=lambda user: f"Q2: {GAP_SENTENCE} [A03 L5].")
     code, run_dir = run(tmp_path, gateway)
@@ -1226,8 +1270,161 @@ def test_the_writer_estimate_counts_the_gap_call():
             return None
     _, _, five = levels.writer_estimate(found, [1, 2, 3, 4, 5], Counter(), HAIKU)
     _, _, one = levels.writer_estimate(found, [1], Counter(), HAIKU)
-    # Five writer calls and three fix calls a question, the recommendation and its fix, and the
-    # gap call with its cite and repair calls.
-    assert five == 5 * 4 + 2 + 3
+    # Five writer calls and three fix calls a question, the recommendation and its fix, the gap
+    # call with its cite and repair calls, and the base call with its cite and repair calls.
+    assert five == 5 * 4 + 2 + 3 + 3
     assert one == 4
-    assert levels.fresh_writer_estimate(1, [1, 2, 3, 4, 5])[2] == 5 * 4 + 2 + 3
+    assert levels.fresh_writer_estimate(1, [1, 2, 3, 4, 5])[2] == 5 * 4 + 2 + 3 + 3
+
+
+# ---------------------------------------------------------------- what the business rests on
+
+
+BASE_HEADING = "What does the business rest on?"
+BASE_SENTENCE = "Acme leases the premises at $10,000 a month"
+
+
+def base_reply(user):
+    return f"{BASE_SENTENCE} [A03 L3]."
+
+
+def test_a_base_reply_opens_the_report_under_its_heading_with_endnotes(tmp_path):
+    gateway = Fake(base=base_reply)
+    code, run_dir = run(tmp_path, gateway)
+    assert code == 0
+    bases = gateway.of("base")
+    assert len(bases) == 1
+    assert bases[0]["model"] == HAIKU and bases[0]["effort"] == levels.WRITER_EFFORT
+    report, _, record = outputs(run_dir)
+    headings = [line[3:] for line in report.splitlines() if line.startswith("## ")]
+    assert headings == [levels.SUMMARY_HEADING, BASE_HEADING, *levels.QUESTIONS, levels.NOTES_HEADING]
+    assert section(report, BASE_HEADING).strip() == f"{BASE_SENTENCE} [A03 L3]."
+    # The summary's source is number 1, the opening section's the next.
+    assert raw_section(report, BASE_HEADING).strip() == f"{BASE_SENTENCE} [2]."
+    assert endnotes(report)[2] == "A03 c.txt, lines 3"
+    assert record["base"]["added"] == 1
+    assert record["base"]["cited"] == ["A03"]
+    assert record["base"]["dropped"] == 0 and record["base"]["empty"] is False
+    assert record["base"]["calls"] >= 1
+    # The opening section is no question: no coverage or figure record is kept for it.
+    assert "0" not in record["sections"]
+    assert record["counter"]["lost"] == 0
+
+
+def test_the_base_prompt_holds_every_paragraph_and_no_appendix_lines(tmp_path):
+    gateway = Fake()
+    code, _ = run(tmp_path, gateway)
+    assert code == 0
+    user = gateway.of("base")[0]["user"]
+    blocks = blocks_of(user)
+    assert [block["doc"] for block in blocks.values()] == sorted(DOCS)
+    for doc in DOCS:
+        assert f"Paragraph for {doc}: the deal and the money it carries." in user
+    assert "[medium; Debt and security]" not in user
+    assert "The Lender makes a loan of $5,000,000 to Acme Inc." not in user
+    assert "Schedule A of the lease is not attached." not in user
+    assert "### " not in user
+
+
+def test_the_base_system_asks_for_term_renewal_exclusivity_and_payment():
+    system = levels.BASE_SYSTEM
+    for words in ("revenue", "renew", "exclusiv", "paid", "NONE", "[A07 L130]"):
+        assert words in system
+
+
+def test_a_none_base_reply_writes_no_opening_section_and_changes_nothing(tmp_path):
+    gateway = Fake()
+    code, run_dir = run(tmp_path, gateway)
+    assert code == 0
+    assert len(gateway.of("base")) == 1
+    assert gateway.of("cite") == []
+    report, _, record = outputs(run_dir)
+    assert BASE_HEADING not in report
+    headings = [line[3:] for line in report.splitlines() if line.startswith("## ")]
+    assert headings == [levels.SUMMARY_HEADING, *levels.QUESTIONS, levels.NOTES_HEADING]
+    assert section(report, levels.QUESTIONS[1]).strip() == "Acme owes the Lender a loan of $5,000,000 [A01 L3]."
+    assert record["base"]["empty"] is True
+    assert record["base"]["added"] == 0 and record["base"]["dropped"] == 0
+
+
+def test_a_base_sentence_citing_no_agreement_goes_through_the_cite_call_and_is_dropped(tmp_path):
+    gateway = Fake(base=lambda user: "Acme is the exclusive manager of the network in its area.")
+    code, run_dir = run(tmp_path, gateway)
+    assert code == 0
+    assert any("exclusive manager" in call["user"] for call in gateway.of("cite"))
+    report, _, record = outputs(run_dir)
+    assert "exclusive manager" not in report
+    assert BASE_HEADING not in report
+    assert record["base"]["added"] == 0
+    assert record["base"]["dropped"] == 1
+    assert record["base"]["uncited"] == 1
+
+
+def test_the_gap_prompt_shows_the_opening_section_under_its_heading(tmp_path):
+    gateway = Fake(base=base_reply)
+    code, _ = run(tmp_path, gateway)
+    assert code == 0
+    user = gateway.of("gap")[0]["user"]
+    assert BASE_HEADING in user
+    opening = user.split(BASE_HEADING, 1)[1].split("Question 1:", 1)[0]
+    assert f"{BASE_SENTENCE} [A03 L3]." in opening
+
+
+def test_a_gap_point_for_the_opening_section_is_dropped_and_counted(tmp_path):
+    gateway = Fake(base=base_reply, gap=lambda user: "Q0: Acme pays rent of $10,000 a month [A03 L3].")
+    code, run_dir = run(tmp_path, gateway)
+    assert code == 0
+    report, _, record = outputs(run_dir)
+    assert section(report, BASE_HEADING).strip() == f"{BASE_SENTENCE} [A03 L3]."
+    assert record["gap"]["added"] == {}
+    assert record["gap"]["dropped"] == 1
+
+
+def test_with_some_questions_no_base_call_is_made(tmp_path):
+    gateway = Fake(base=base_reply)
+    code, run_dir = run(tmp_path, gateway, "--questions", "2,4")
+    assert code == 0
+    assert gateway.of("base") == []
+    report, _, record = outputs(run_dir)
+    assert BASE_HEADING not in report
+    assert record.get("base") is None
+
+
+def test_the_writer_estimate_counts_the_base_call(monkeypatch):
+    found = [{"handle": "A01", "doc": "a.txt", "paragraph": "A paragraph.", "questions": [1], "names": []}]
+
+    class Counter:
+        def count_tokens(self, model, system, messages):
+            return None
+    before_in, before_out, before_calls = levels.writer_estimate(found, [1, 2, 3, 4, 5], Counter(), HAIKU)
+    fresh_before = levels.fresh_writer_estimate(1, [1, 2, 3, 4, 5])
+    monkeypatch.setattr(levels, "BASE_SYSTEM", getattr(levels, "BASE_SYSTEM", "") + " word" * 4000,
+                        raising=False)
+    after_in, after_out, after_calls = levels.writer_estimate(found, [1, 2, 3, 4, 5], Counter(), HAIKU)
+    # The base prompt is in the tokens in, once.
+    grown = after_in - before_in
+    assert 0 < grown and grown == levels.estimate_tokens(levels.BASE_SYSTEM) - levels.estimate_tokens(
+        levels.BASE_SYSTEM[:-len(" word" * 4000)])
+    assert after_out == before_out and after_calls == before_calls == 5 * 4 + 2 + 3 + 3
+    assert levels.fresh_writer_estimate(1, [1, 2, 3, 4, 5])[0] > fresh_before[0]
+    # A subset of questions makes no base call.
+    _, _, some = levels.writer_estimate(found, [1, 2], Counter(), HAIKU)
+    assert some == 2 * 4
+
+
+def test_the_base_call_is_replayed_from_saved_replies_at_no_cost(tmp_path):
+    gateway = Fake(base=base_reply)
+    code, run_dir = run(tmp_path, gateway)
+    assert code == 0
+    first, _, _ = outputs(run_dir)
+    assert len(gateway.of("base")) == 1
+    assert BASE_SENTENCE in first
+    again = Fake(base=lambda user: (_ for _ in ()).throw(AssertionError("the base call must replay")))
+    code = levels.main([str(tmp_path / "room"), str(run_dir), "--from-notes", str(tmp_path / "notes"),
+                        "--model", HAIKU, "--writer-model", HAIKU, "--yes"],
+                       gateway=again, ledger=write_ledger(tmp_path / "LEDGER2.md"))
+    assert code == 0
+    assert again.of("base") == []
+    report, _, record = outputs(run_dir)
+    assert report == first
+    assert record["dollars"] == 0
