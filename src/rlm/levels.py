@@ -30,10 +30,11 @@ Code checks only:
   holds line 31 and of every section an item on that line runs through. A sentence that cites no handle, an unknown handle or a line outside
   its document goes back once with the list of handles and lines; if still failing it stands
   with the citations that resolve, or none, and is counted. The checks read the full citations,
-  [doc.txt | doc.txt#l95]. report.md prints them short, one bracket at the end of each sentence:
-  each handle once with the lines its sections start at, as [A01 L3, L7; A03 L3]. The appendix
-  keeps the full citations, and its headings, such as ### A01 doc.txt, are the key from handle
-  to document.
+  [doc.txt | doc.txt#l95]. report.md prints each sentence with numbered endnotes, [3] or [3, 4]:
+  one endnote is one handle with the lines its sections start at in that sentence, the same
+  handle and lines anywhere in the report keep one number, and numbers run in order of first
+  use. A last ## Notes section lists them, as 3. A01 doc.txt, lines 3, 7. The appendix keeps the
+  full citations, and its headings, such as ### A01 doc.txt, are the key from handle to document.
 - Handles in prose. A handle such as A07 belongs only inside a citation bracket. The words of
   each settled sentence are searched for one outside it; the count is kept on each section and
   in room.json's failures as handles_in_prose. Nothing is asked back for it.
@@ -136,6 +137,7 @@ SECTION_TOKENS = 3_000
 
 SUMMARY_HEADING = HEADINGS[0]
 LEFT_OUT_HEADING = "Left out of the report"
+NOTES_HEADING = "Notes"
 AGREEMENTS_HEADING = "Agreements"
 APPENDIX = "appendix.md"
 
@@ -680,19 +682,44 @@ def line_label(anchor: str) -> str:
     return anchor.rpartition("#")[2] or anchor
 
 
-def short(sentence: dict) -> str:
-    """A sentence as report.md prints it: its words and one bracket at its end, each handle once
-    in the order the sentence cites it with its sections in the order its items list them, as
-    [A01 L3, L7; A03 L3]. The appendix's headings are the key from handle to document."""
+class Endnotes:
+    """The numbered sources of report.md. An endnote is one handle with the lines cited for it in
+    a sentence; the same pair keeps its number wherever it recurs, and numbers run from 1 in the
+    order the report first uses them."""
+
+    def __init__(self, docs: dict[str, str]):
+        self.docs = docs
+        self.numbers: dict[tuple[str, tuple[str, ...]], int] = {}
+
+    def number(self, handle: str, lines: list[str]) -> int:
+        return self.numbers.setdefault((handle, tuple(lines)), len(self.numbers) + 1)
+
+    def lines(self) -> list[str]:
+        """The Notes section's lines in number order: 3. A01 doc.txt, lines 3, 7."""
+        out = []
+        for (handle, lines), n in self.numbers.items():
+            where = f"{handle} {self.docs[handle]}" if handle in self.docs else handle
+            out.append(f"{n}. {where}, lines {', '.join(lines)}" if lines else f"{n}. {where}")
+        return out
+
+
+def short(sentence: dict, notes: Endnotes) -> str:
+    """A sentence as report.md prints it: its words and one marker at its end, [3] or [3, 4], one
+    number per handle it cites in the order it cites them, the lines of the handle being those of
+    its items' sections. The Notes section is the key from number to document and lines."""
     body = room.clean(sentence["text"]).rstrip(" .!?") or sentence["text"]
     if not sentence["items"]:
         return body + "."
     sections: dict[str, list[str]] = {}
     for entry, (handle, _) in zip(sentence["items"], sentence["refs"]):
         found = sections.setdefault(handle, [])
-        found += [label for label in map(line_label, entry["cites"]) if label not in found]
-    cites = "; ".join(f"{handle} {', '.join(labels)}" if labels else handle for handle, labels in sections.items())
-    return f"{body} [{cites}]."
+        for cite in entry["cites"]:
+            label = line_label(cite)
+            label = label[1:] if label[1:].isdigit() else label
+            if label not in found:
+                found.append(label)
+    marks = ", ".join(str(notes.number(handle, labels)) for handle, labels in sections.items())
+    return f"{body} [{marks}]."
 
 
 def cite_user(numbered: list[tuple[int, dict]], index: Room) -> str:
@@ -837,9 +864,9 @@ def write_section(question: int, found: list[dict], index: Room, gateway, model:
     return paragraphs, record
 
 
-def section_text(paragraphs: list[list[dict]], question: int) -> str:
+def section_text(paragraphs: list[list[dict]], question: int, notes: Endnotes) -> str:
     """A section's prose: each paragraph's sentences with their citations, as the model wrote them."""
-    lines = [" ".join(short(sentence) for sentence in paragraph) for paragraph in paragraphs if paragraph]
+    lines = [" ".join(short(sentence, notes) for sentence in paragraph) for paragraph in paragraphs if paragraph]
     if not lines:
         return ("No section was written for this question; the agreements it bears on are listed under "
                 f"{LEFT_OUT_HEADING} in {APPENDIX}.")
@@ -940,16 +967,20 @@ def appendix(found: list[dict], left_out: list[dict]) -> tuple[str, list[tuple[s
 
 
 def report(questions: list[int], sections: dict[int, list[list[dict]]], line: str | None,
-           material: list[list[dict]] | None) -> str:
+           material: list[list[dict]] | None, docs: dict[str, str] | None = None) -> str:
+    """report.md: the summary, then the sections, then ## Notes with the endnotes the body used."""
+    notes = Endnotes(docs or {})
     parts: list[str] = []
     if material is not None:
         parts += [f"## {SUMMARY_HEADING}", ""]
         if line:
             parts += [line, ""]
-        parts += [" ".join(short(sentence) for sentence in paragraph) for paragraph in material if paragraph]
+        parts += [" ".join(short(sentence, notes) for sentence in paragraph) for paragraph in material if paragraph]
         parts.append("")
     for question in questions:
-        parts += [f"## {QUESTIONS[question - 1]}", "", section_text(sections[question], question), ""]
+        parts += [f"## {QUESTIONS[question - 1]}", "", section_text(sections[question], question, notes), ""]
+    if notes.numbers:
+        parts += [f"## {NOTES_HEADING}", "", *notes.lines(), ""]
     return "\n".join(parts).rstrip("\n") + "\n"
 
 
@@ -1031,7 +1062,7 @@ def build(notes_dir: Path, room_dir: Path, run_dir: Path, gateway, ledger, phase
     if top:
         cited_anywhere |= set(top["cited"])
     left_out = left_out_entries(found, records, cited_anywhere)
-    body = report(questions, sections, line, material)
+    body = report(questions, sections, line, material, {a["handle"]: a["doc"] for a in found})
     extra, placed = appendix(found, left_out)
     steps: dict[str, dict[str, list[str]]] = {}
     steps["place"] = room.placement_losses({item["id"]: item for item in items}, placed)

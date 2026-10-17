@@ -217,9 +217,16 @@ def test_a_full_room_in_three_levels_loses_nothing(notes_dir, room_dir, key_path
     from rlm.verify import narrative_blocks
     from rlm.write import body_lines, citations, split_sentences
     assert citations(report) == []
+    # The body cites by endnote markers; put each back as its short bracket to count the sources.
+    notes = {int(n): rest for n, rest in re.findall(r"^(\d+)\. (.+)$", report.partition("\n## Notes\n")[2], re.M)}
+    def put(match):
+        return "[" + "; ".join(notes[int(n)].replace(", lines ", " L", 1).replace(", ", ", L")
+                               if ", lines " in notes[int(n)] else notes[int(n)].split(" ")[0]
+                               for n in re.split(r",\s*", match.group(1))) + "]"
+    report_short = re.sub(r"\[(\d+(?:,\s*\d+)*)\]", put, report.partition("\n## Notes\n")[0])
     assert len(report.encode("utf-8")) < SIZE_LIMIT, len(report.encode("utf-8"))
     most = 0
-    for _, text in narrative_blocks(report):
+    for _, text in narrative_blocks(report_short):
         for line in body_lines(text):
             for sentence in split_sentences(line):
                 count = 0

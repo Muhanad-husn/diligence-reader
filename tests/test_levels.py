@@ -207,7 +207,39 @@ def outputs(run_dir: Path) -> tuple[str, str, dict]:
             json.loads((run_dir / "room.json").read_text(encoding="utf-8")))
 
 
+def endnotes(report: str) -> dict[int, str]:
+    """The Notes section of report.md as number to the text after it: A01 a.txt, lines 3, 7."""
+    block = report.split(f"\n## {levels.NOTES_HEADING}\n", 1)[1]
+    return {int(n): rest for n, rest in re.findall(r"^(\d+)\. (.+)$", block, re.M)}
+
+
+def expanded(report: str) -> str:
+    """The body with each endnote marker put back as the old short bracket, [1, 2] to
+    [A01 L3, L7; A03 L3], so a test can say which sources a sentence rests on."""
+    notes = endnotes(report)
+    head, mark, tail = report.partition(f"\n## {levels.NOTES_HEADING}\n")
+
+    def put(match):
+        parts = []
+        for n in re.split(r",\s*", match.group(1)):
+            handle, _, rest = notes[int(n)].partition(" ")
+            lines = rest.partition(", lines ")[2]
+            parts.append(handle + (" " + ", ".join(f"L{x}" for x in re.split(r",\s*", lines)) if lines else ""))
+        return "[" + "; ".join(parts) + "]"
+    return re.sub(r"\[(\d+(?:,\s*\d+)*)\]", put, head) + mark + tail
+
+
+def raw_body(report: str) -> str:
+    """report.md up to its Notes section."""
+    return report.split(f"\n## {levels.NOTES_HEADING}\n", 1)[0]
+
+
 def section(report: str, heading: str) -> str:
+    """A body section with its endnote markers put back as short brackets (see expanded)."""
+    return ("\n" + expanded(report)).split(f"\n## {heading}\n", 1)[1].split("\n## ", 1)[0]
+
+
+def raw_section(report: str, heading: str) -> str:
     return ("\n" + report).split(f"\n## {heading}\n", 1)[1].split("\n## ", 1)[0]
 
 
@@ -385,7 +417,7 @@ def test_a_sentence_still_failing_after_its_one_repair_stands_and_is_counted(tmp
     assert code == 0
     report, _, record = outputs(run_dir)
     assert len(gateway.of("repair")) == 1
-    assert "The Lender lent Acme 987654321 dollars [A01 L3]." in report
+    assert "The Lender lent Acme 987654321 dollars [A01 L3]." in expanded(report)
     assert record["failures"]["kept_failing"] == 1
 
 
@@ -521,7 +553,7 @@ def test_the_recommendation_line_heads_the_report(tmp_path):
     assert any(line.startswith(f"{RECOMMENDATION} Hold back $5,000,000") for line in top.splitlines())
     assert "[A01 L3]" in top
     headings = [line[3:] for line in report.splitlines() if line.startswith("## ")]
-    assert headings == [levels.SUMMARY_HEADING, *levels.QUESTIONS]
+    assert headings == [levels.SUMMARY_HEADING, *levels.QUESTIONS, levels.NOTES_HEADING]
     assert record["recommendation"] is True
 
 
@@ -533,7 +565,7 @@ def test_questions_two_runs_only_question_two_and_no_level_three(tmp_path):
     assert gateway.of("recommend") == []
     report, _, record = outputs(run_dir)
     headings = [line[3:] for line in report.splitlines() if line.startswith("## ")]
-    assert headings == [levels.QUESTIONS[1]]
+    assert headings == [levels.QUESTIONS[1], levels.NOTES_HEADING]
     assert RECOMMENDATION not in report
     assert record["questions"] == [2]
 
@@ -1005,3 +1037,79 @@ def test_the_counter_agrees_with_the_section_under_the_own_figure_rule(tmp_path,
     records[2]["unfigured"] = ["A01"]
     left_out = [{"handle": "A01", "questions": [], "unfigured": [2]}]
     assert levels.coverage_losses(found, records, everyone, left_out) == []
+
+
+# ---------------------------------------------------------------- numbered endnotes
+
+
+def test_a_body_sentence_ends_with_a_numbered_marker_and_the_notes_name_its_source(tmp_path):
+    gateway = Fake(writer=lambda user: "Acme owes the Lender a loan of $5,000,000 [A01 L3].")
+    code, run_dir = run(tmp_path, gateway, "--questions", "2")
+    assert code == 0
+    report, _, _ = outputs(run_dir)
+    assert "Acme owes the Lender a loan of $5,000,000 [1]." in raw_section(report, levels.QUESTIONS[1])
+    assert endnotes(report) == {1: "A01 a.txt, lines 3"}
+    assert not re.search(r"A\d+ L\d+", raw_body(report))
+
+
+def test_the_same_handle_and_lines_reuse_one_number_and_a_sentence_on_two_sources_lists_both(tmp_path):
+    def writer(user):
+        return ("Acme owes the Lender a loan of $5,000,000 [A01 L3]. "
+                "A sale of Acme is a default [A01 L5; A03 L3]. "
+                "The loan is a debt of $5,000,000 [A01 L3].")
+    gateway = Fake(writer=writer)
+    code, run_dir = run(tmp_path, gateway, "--questions", "2")
+    assert code == 0
+    report, _, _ = outputs(run_dir)
+    body = raw_section(report, levels.QUESTIONS[1])
+    assert "Acme owes the Lender a loan of $5,000,000 [1]." in body
+    assert "A sale of Acme is a default [2, 3]." in body
+    assert "The loan is a debt of $5,000,000 [1]." in body
+    assert endnotes(report) == {1: "A01 a.txt, lines 3", 2: "A01 a.txt, lines 5", 3: "A03 c.txt, lines 3"}
+
+
+def test_one_handle_with_two_lines_is_one_endnote(tmp_path):
+    gateway = Fake(writer=lambda user: "Acme owes the Lender $5,000,000, repayable on December 31, 2006 [A01].")
+    code, run_dir = run(tmp_path, gateway, "--questions", "2")
+    assert code == 0
+    report, _, _ = outputs(run_dir)
+    assert "repayable on December 31, 2006 [1]." in raw_section(report, levels.QUESTIONS[1])
+    assert endnotes(report) == {1: "A01 a.txt, lines 3, 7"}
+
+
+def test_numbers_run_through_the_summary_first_then_the_sections_and_notes_come_last(tmp_path):
+    gateway = Fake()
+    code, run_dir = run(tmp_path, gateway)
+    assert code == 0
+    report, appendix, _ = outputs(run_dir)
+    notes = endnotes(report)
+    assert list(notes) == list(range(1, len(notes) + 1))
+    # The summary comes first, so its source is number 1.
+    assert "[1]" in raw_section(report, levels.SUMMARY_HEADING)
+    assert notes[1] == "A01 a.txt, lines 3"
+    # Each marker's first appearance in the body is the next unused number.
+    seen = []
+    for group in re.findall(r"\[(\d+(?:, \d+)*)\]", raw_body(report)):
+        for n in map(int, group.split(", ")):
+            if n not in seen:
+                seen.append(n)
+    assert seen == list(range(1, len(notes) + 1))
+    # Notes is the last section, after every question section and after any Left out heading.
+    headings = [line[3:] for line in report.splitlines() if line.startswith("## ")]
+    assert headings[-1] == levels.NOTES_HEADING
+    assert report.rfind("\n## Left out") < report.rfind("\n## " + levels.NOTES_HEADING)
+    # Each line names the handle and the appendix's document name for it.
+    docs = dict(re.findall(r"^### (A\d+) (\S+)$", appendix, re.M))
+    for text in notes.values():
+        handle, doc = text.split(",")[0].split(" ")
+        assert docs[handle] == doc
+
+
+def test_a_scorer_that_cuts_the_report_at_left_out_still_gets_the_whole_body(tmp_path):
+    gateway = Fake()
+    code, run_dir = run(tmp_path, gateway)
+    assert code == 0
+    report, _, _ = outputs(run_dir)
+    cut = report.split("\n## Left out", 1)[0]
+    assert levels.QUESTIONS[-1] in cut
+    assert re.search(r"A\d+ L\d+", raw_body(report)) is None
