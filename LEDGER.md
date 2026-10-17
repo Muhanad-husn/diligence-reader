@@ -492,3 +492,5 @@ Rows below this line book the cost the gateway reported for the call (#160), not
 | 2026-10-17 | room-levels | 9 | anthropic/claude-haiku-5-5 | 363571 | 135206 | 0.1040 | 10.8522 | 0 | 2690 |
 | 2026-10-17 | room-levels | 9 | anthropic/claude-haiku-5-5 | 366954 | 131203 | 0.1021 | 10.7501 | 2690 | 0 |
 | 2026-10-17 | room-levels | 9 | anthropic/claude-haiku-5-5 | 457157 | 159828 | 0.1255 | 10.6246 | 1614 | 1076 |
+| 2026-10-17 | room-risknotes | 9 | anthropic/claude-haiku-5-5 | 837855 | 511613 | 0.3270 | 10.2976 | 142494 | 8636 |
+| 2026-10-17 | room-levels | 9 | anthropic/claude-haiku-5-5 | 392321 | 132283 | 0.1054 | 10.1922 | 0 | 2690 |
