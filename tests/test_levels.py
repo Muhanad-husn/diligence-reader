@@ -306,20 +306,33 @@ def test_the_writer_receives_every_paragraph_and_every_item(tmp_path):
     assert tagged_of(first["user"]) == ["A01"]
 
 
-def test_handles_become_the_repository_citations(tmp_path):
+def test_handles_become_short_citations_to_real_sections(tmp_path):
     gateway = Fake()
     code, run_dir = run(tmp_path, gateway)
     assert code == 0
-    report, _, record = outputs(run_dir)
-    assert not re.search(r"\[A\d+", report)
+    report, appendix, record = outputs(run_dir)
     anchors = room_anchors(tmp_path / "room")
+    docs = {handle: doc for handle, doc in re.findall(r"^### (A\d+) (\S+)$", appendix, re.M)}
     body = section(report, levels.QUESTIONS[1])
-    found = citations(body)
+    found = re.findall(r"\[(A\d+) L(\d+)\]", body)
     assert found
-    for doc, anchor in found:
-        assert anchor in anchors
-    assert ("a.txt", "a.txt#l3") in found
+    for handle, line in found:
+        assert f"{docs[handle]}#l{line}" in anchors
+    assert ("A01", "3") in found
     assert record["sections"]["2"]["cited"] == ["A01"]
+
+
+def test_one_handle_one_section_is_one_short_bracket_and_the_full_form_stays_in_the_appendix(tmp_path):
+    gateway = Fake()
+    code, run_dir = run(tmp_path, gateway)
+    assert code == 0
+    report, appendix, _ = outputs(run_dir)
+    assert "Acme owes the Lender a loan of $5,000,000 [A01 L3]." in section(report, levels.QUESTIONS[1])
+    assert citations(report) == []
+    assert "[a.txt | a.txt#l3]" not in report
+    # The appendix keeps the full citations and whole quotes in its evidence.
+    assert '"The Lender makes a loan of $5,000,000 to Acme Inc." | [a.txt | a.txt#l3]' in appendix
+    assert "### A01 a.txt" in appendix
 
 
 def test_an_unknown_handle_is_asked_once_then_stands_uncited_and_counted(tmp_path):
@@ -344,7 +357,7 @@ def test_an_unknown_line_is_a_citation_failure_and_a_good_fix_is_kept(tmp_path):
     code, run_dir = run(tmp_path, gateway, "--questions", "2")
     assert code == 0
     report, _, record = outputs(run_dir)
-    assert "[a.txt | a.txt#l3]" in section(report, levels.QUESTIONS[1])
+    assert "Acme owes the Lender a loan of $5,000,000 [A01 L3]." in section(report, levels.QUESTIONS[1])
     assert record["failures"]["uncited"] == 0
     assert record["sections"]["2"]["cite_fixed"] == 1
 
@@ -372,7 +385,7 @@ def test_a_sentence_still_failing_after_its_one_repair_stands_and_is_counted(tmp
     assert code == 0
     report, _, record = outputs(run_dir)
     assert len(gateway.of("repair")) == 1
-    assert "The Lender lent Acme 987654321 dollars [a.txt | a.txt#l3]." in report
+    assert "The Lender lent Acme 987654321 dollars [A01 L3]." in report
     assert record["failures"]["kept_failing"] == 1
 
 
@@ -400,7 +413,7 @@ def test_a_cover_reply_that_writes_the_agreement_puts_it_in_the_report(tmp_path)
     code, run_dir = run(tmp_path, gateway)
     assert code == 0
     report, appendix, record = outputs(run_dir)
-    assert "[b.txt | b.txt#l3]" in section(report, levels.QUESTIONS[2])
+    assert "[A02 L3]" in section(report, levels.QUESTIONS[2])
     assert not any(entry["handle"] == "A02" and 3 in entry["questions"] for entry in record["left_out"])
     # The writer's own sentence is kept: the cover adds and never replaces.
     assert "Acme owes nothing more here." in section(report, levels.QUESTIONS[2])
@@ -448,7 +461,7 @@ def test_a_room_over_the_budget_is_written_by_groups_then_merged(tmp_path, monke
     merges = gateway.of("merge")
     assert len(merges) == 1
     report, _, record = outputs(run_dir)
-    assert "[a.txt | a.txt#l3]" in section(report, levels.QUESTIONS[1])
+    assert "[A01 L3]" in section(report, levels.QUESTIONS[1])
     assert record["sections"]["2"]["groups"] == len(writers)
 
 
@@ -506,7 +519,7 @@ def test_the_recommendation_line_heads_the_report(tmp_path):
         assert question in recommend
     top = section(report, levels.SUMMARY_HEADING)
     assert any(line.startswith(f"{RECOMMENDATION} Hold back $5,000,000") for line in top.splitlines())
-    assert "[a.txt | a.txt#l3]" in top
+    assert "[A01 L3]" in top
     headings = [line[3:] for line in report.splitlines() if line.startswith("## ")]
     assert headings == [levels.SUMMARY_HEADING, *levels.QUESTIONS]
     assert record["recommendation"] is True
@@ -598,7 +611,7 @@ def test_a_seventy_agreement_room_under_the_budget_is_one_writer_call_per_questi
         (notes_dir / f"{doc}.json").write_text(json.dumps(note), encoding="utf-8")
     counter = lambda system, messages: (len(system) + sum(len(m["content"]) for m in messages)) // 4
     gateway = Fake(counter=counter, writer=lambda user: " ".join(
-        f"The agreement is in the room [{handle}]." for handle in tagged_of(user)))
+        f"The agreement is in the room [{handle}]." for handle in tagged_of(user)), cover=lambda user: "")
     code = levels.main([str(room_dir), str(tmp_path / "run"), "--from-notes", str(notes_dir), "--model", HAIKU,
                         "--writer-model", HAIKU, "--yes"], gateway=gateway, ledger=write_ledger(tmp_path / "L.md"))
     assert code == 0
@@ -620,12 +633,12 @@ def test_a_handle_alone_resolves_to_the_section_carrying_the_sentence_figures(tm
     assert code == 0
     report, _, record = outputs(run_dir)
     body = section(report, levels.QUESTIONS[1])
-    assert "The loan is repayable on December 31, 2006 [a.txt | a.txt#l7]." in body
-    assert "Acme owes the Lender $5,000,000 [a.txt | a.txt#l3]." in body
+    assert "The loan is repayable on December 31, 2006 [A01 L7]." in body
+    assert "Acme owes the Lender $5,000,000 [A01 L3]." in body
     # No figure: one citation, the section of the document's first high item.
-    assert "A sale of Acme is a default under the loan [a.txt | a.txt#l5]." in body
+    assert "A sale of Acme is a default under the loan [A01 L5]." in body
     # A figure no section carries: the same one citation, and the repair is asked once.
-    assert "The loan is 987654321 dollars [a.txt | a.txt#l5]." in body
+    assert "The loan is 987654321 dollars [A01 L5]." in body
     assert len(gateway.of("repair")) == 1
     assert "The Lender makes a loan of $5,000,000 to Acme Inc." in gateway.of("repair")[0]["user"]
     assert record["failures"]["kept_failing"] == 1
@@ -648,8 +661,8 @@ def test_two_figures_in_two_sections_of_one_document_render_two_citations(tmp_pa
     code, run_dir = run(tmp_path, gateway, "--questions", "2")
     assert code == 0
     report, _, _ = outputs(run_dir)
-    assert ("Acme owes the Lender $5,000,000, repayable on December 31, 2006 [a.txt | a.txt#l3] "
-            "[a.txt | a.txt#l7].") in section(report, levels.QUESTIONS[1])
+    assert ("Acme owes the Lender $5,000,000, repayable on December 31, 2006 [A01 L3, L7]."
+            in section(report, levels.QUESTIONS[1]))
 
 
 def test_a_handle_with_no_figure_renders_one_citation_and_falls_back_past_high_items(tmp_path):
@@ -659,9 +672,9 @@ def test_a_handle_with_no_figure_renders_one_citation_and_falls_back_past_high_i
     assert code == 0
     body = section(outputs(run_dir)[0], levels.QUESTIONS[1])
     # c.txt has no high item: its first item's section.
-    assert "Acme keeps a lease [c.txt | c.txt#l3]." in body
-    assert "Each party keeps a secret [d.txt | d.txt#l3]." in body
-    assert "A sale of Acme is a default [a.txt | a.txt#l5] [c.txt | c.txt#l3]." in body
+    assert "Acme keeps a lease [A03 L3]." in body
+    assert "Each party keeps a secret [A04 L3]." in body
+    assert "A sale of Acme is a default [A01 L5; A03 L3]." in body
 
 
 # ---------------------------------------------------------------- the prompts
@@ -683,3 +696,96 @@ def test_the_repair_prompt_fixes_or_drops_a_figure_and_writes_nothing_about_what
     code, _ = run(tmp_path, gateway, "--questions", "2")
     assert code == 0
     assert len(gateway.of("repair")) == 1
+
+
+# ---------------------------------------------------------------- the figure check
+
+
+def no_figure_for_a01(user):
+    """A writer that cites A01 for question 2 without its $5,000,000, and the fake writer elsewhere."""
+    if question_of(user) == 2:
+        return "Acme has a loan from the Lender [A01]."
+    return Fake.writer(user)
+
+
+def test_figure_questions_are_one_and_two():
+    assert levels.FIGURE_QUESTIONS == (1, 2)
+    assert "without their figures" in levels.COVER_SYSTEM
+
+
+def test_an_agreement_cited_without_its_figure_goes_back_and_a_reply_with_it_clears_left_out(tmp_path):
+    gateway = Fake(writer=no_figure_for_a01)
+    code, run_dir = run(tmp_path, gateway, "--questions", "2")
+    assert code == 0
+    covers = gateway.of("cover")
+    assert len(covers) == 1
+    assert list(blocks_of(covers[0]["user"])) == ["A01"]
+    assert "Paragraph for a.txt" in covers[0]["user"]
+    report, appendix, record = outputs(run_dir)
+    body = section(report, levels.QUESTIONS[1])
+    # The cover adds and never replaces.
+    assert "Acme has a loan from the Lender [A01 L5]." in body
+    assert "Acme owes the Lender a loan of $5,000,000 [A01 L3]." in body
+    assert record["sections"]["2"]["figure_reasked"] == ["A01"]
+    assert record["sections"]["2"]["unfigured"] == []
+    assert "A01" not in [entry["handle"] for entry in record["left_out"]]
+    assert "a.txt" not in left_out_block(appendix)
+    assert all(entry["unfigured"] == [] for entry in record["left_out"])
+
+
+def test_a_cover_reply_without_the_figure_leaves_the_agreement_listed_without_its_figures(tmp_path):
+    gateway = Fake(writer=no_figure_for_a01, cover=lambda user: "")
+    code, run_dir = run(tmp_path, gateway, "--questions", "2")
+    assert code == 0
+    assert len(gateway.of("cover")) == 1
+    _, appendix, record = outputs(run_dir)
+    assert record["sections"]["2"]["figure_reasked"] == ["A01"]
+    assert record["sections"]["2"]["unfigured"] == ["A01"]
+    entry = next(entry for entry in record["left_out"] if entry["handle"] == "A01")
+    assert entry["unfigured"] == [2]
+    assert entry["questions"] == []
+    lines = [line for line in left_out_block(appendix).splitlines() if line.startswith("- A01 ")]
+    assert len(lines) == 1
+    assert "cited in question 2 without its figures" in lines[0]
+    assert record["counter"]["lost"] == 0
+
+
+def test_an_agreement_whose_items_carry_no_amount_is_never_sent_back_for_figures(tmp_path):
+    gateway = Fake()
+    code, run_dir = run(tmp_path, gateway, "--questions", "2",
+                        paragraphs={"d.txt": {"paragraph": "The nondisclosure agreement.", "questions": [2]}})
+    assert code == 0
+    _, _, record = outputs(run_dir)
+    assert record["sections"]["2"]["tagged"] == ["A01", "A04"]
+    assert record["sections"]["2"]["cited"] == ["A01", "A04"]
+    assert gateway.of("cover") == []
+    assert record["sections"]["2"]["figure_reasked"] == []
+    assert record["sections"]["2"]["unfigured"] == []
+
+
+def test_question_three_is_never_figure_checked(tmp_path):
+    def writer(user):
+        return "Acme gives a guaranty for its subsidiary [A02]." if question_of(user) == 3 else Fake.writer(user)
+    gateway = Fake(writer=writer)
+    code, run_dir = run(tmp_path, gateway)
+    assert code == 0
+    assert [call for call in gateway.of("cover") if question_of(call["user"]) == 3] == []
+    _, _, record = outputs(run_dir)
+    assert record["sections"]["3"]["figure_reasked"] == []
+    assert record["sections"]["3"]["unfigured"] == []
+    assert not any(entry["handle"] == "A02" for entry in record["left_out"])
+
+
+def test_an_uncited_and_an_unfigured_agreement_go_back_in_one_cover_call(tmp_path):
+    gateway = Fake(writer=no_figure_for_a01)
+    code, run_dir = run(tmp_path, gateway, "--questions", "2",
+                        paragraphs={"c.txt": {"paragraph": "The lease of the premises.", "questions": [2]}})
+    assert code == 0
+    covers = gateway.of("cover")
+    assert len(covers) == 1
+    assert sorted(blocks_of(covers[0]["user"])) == ["A01", "A03"]
+    _, _, record = outputs(run_dir)
+    assert record["sections"]["2"]["coverage_reasked"] == ["A03"]
+    assert record["sections"]["2"]["figure_reasked"] == ["A01"]
+    assert record["sections"]["2"]["left_out"] == []
+    assert record["sections"]["2"]["unfigured"] == []

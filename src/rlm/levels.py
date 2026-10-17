@@ -26,17 +26,26 @@ Code checks only:
   items. `[A07 L31]`, where a model still writes it, becomes the citations of the section that
   holds line 31 and of every section an item on that line runs through. A sentence that cites no handle, an unknown handle or a line outside
   its document goes back once with the list of handles and lines; if still failing it stands
-  with the citations that resolve, or none, and is counted.
+  with the citations that resolve, or none, and is counted. The checks read the full citations,
+  [doc.txt | doc.txt#l95]. report.md prints them short, one bracket at the end of each sentence:
+  each handle once with the lines its sections start at, as [A01 L3, L7; A03 L3]. The appendix
+  keeps the full citations, and its headings, such as ### A01 doc.txt, are the key from handle
+  to document.
 - Numbers and certainty. A cited sentence is read with verify's checks against its cited
   sections. One that fails goes back once with its contract text (room.repair); if still failing
   it stands as written and is counted.
 - Coverage. An agreement tagged for questions 1 to 4 and not cited in that section goes back to
-  the writer once with its paragraph; what comes back is added to the section. One
-  still not cited, and an agreement no section cites, is listed under LEFT_OUT_HEADING in the
-  appendix and counted.
+  the writer once with its paragraph; what comes back is added to the section. For questions 1
+  and 2 an agreement's figures are the numbers of 3 digits or more, or with a decimal point, in
+  the amounts of its high and medium items. A tagged agreement with figures that the section
+  cites but never in a paragraph whose words carry one of them goes back in the same one call
+  per section, with its paragraph and its figures. One still not cited, one still cited without
+  its figures, and an agreement no section cites, is listed under LEFT_OUT_HEADING in the
+  appendix with its reason and counted.
 - The counter. Every note item is one numbered line of the appendix, its finding whole, its
   quote whole in the evidence; every agreement is cited in the report or listed under Left out;
-  every tagged agreement is cited in its section or listed under Left out for it. A run where
+  every tagged agreement is cited in its section or listed under Left out for it, and in
+  questions 1 and 2 every one with figures is cited with them or listed for it. A run where
   any of that fails raises room.LostItems naming the step, after the files are written.
 
 `python -m rlm.levels <room_dir> <run_dir>` runs risknotes on the room's text documents (or
@@ -83,6 +92,10 @@ WRITER_WORDS = 900
 # The questions whose tagged agreements must be cited in their section: a deal trigger, a debt, a
 # guarantee or other exposure beyond the debt, a lasting commitment.
 COVERED_QUESTIONS = (1, 2, 3, 4)
+
+# The questions whose tagged agreements must also carry their own figures where they are cited: a
+# deal trigger and a debt, where a figure folded into a group total never reaches the report.
+FIGURE_QUESTIONS = (1, 2)
 
 # The answer tokens a writer reply is planned at: a base, and this many for each agreement it must
 # cover. Past room.ANSWER_LIMIT the call is refused before it is sent.
@@ -156,9 +169,9 @@ Write each sentence again so that every number in it stands in its contract text
 Answer with one JSON object and nothing else, holding every sentence number once:
 {"fixes": [{"n": 1, "text": "..."}]}"""
 
-COVER_SYSTEM = """You are a buy-side analyst writing one section of a diligence report for a buyer acquiring the company whose data room this is. The section, which answers the buyer question at the top, leaves out the agreements below, and each of them bears on that question. Each is under its handle with the paragraph an analyst wrote on it.
+COVER_SYSTEM = """You are a buy-side analyst writing one section of a diligence report for a buyer acquiring the company whose data room this is. The section, which answers the buyer question at the top, leaves out the agreements below or names them without their figures, and each of them bears on that question. Each is under its handle with the paragraph an analyst wrote on it, and where its figures are wanted, the figures its terms carry.
 
-Write the sentences that add each of these agreements to the section, in the section's manner: what the agreement does on this question and its figures. Cite every sentence at its end with the handle of the agreement it rests on, as [A07]. Use only figures the cited paragraphs carry.
+Write the sentences that add each of these agreements to the section, in the section's manner: what the agreement does on this question and its figures. Cite every sentence at its end with the handle of the agreement it rests on, as [A07]. Use only figures the cited paragraphs and figure lines carry, written as they carry them.
 
 Answer with the sentences only, as prose."""
 
@@ -352,12 +365,54 @@ def merge_user(question: int, tagged: list[str], drafts: list[str]) -> str:
     return "\n".join(parts).rstrip()
 
 
-def cover_user(question: int, written: str, blocks: list[tuple[str, str]]) -> str:
+def cover_user(question: int, written: str, blocks: list[tuple[str, str]],
+               unfigured: list[tuple[str, str]] | None = None) -> str:
     """The cover call's user turn: the question, the section as written, then the agreements it
-    left out."""
-    return (f"Question {question}: {QUESTIONS[question - 1]}\n\nThe section as written:\n"
-            f"{written.strip() or '(nothing was written)'}\n\nThe agreements it leaves out:\n\n"
-            + "\n\n".join(text for _, text in blocks))
+    leaves out and the agreements it names without their figures."""
+    parts = [f"Question {question}: {QUESTIONS[question - 1]}", "",
+             f"The section as written:\n{written.strip() or '(nothing was written)'}"]
+    if blocks:
+        parts += ["", "The agreements it leaves out:", "", "\n\n".join(text for _, text in blocks)]
+    if unfigured:
+        parts += ["", "The agreements it names without their figures:", "", "\n\n".join(text for _, text in unfigured)]
+    return "\n".join(parts)
+
+
+def figures(agreement: dict) -> list[str]:
+    """The agreement's figures: the numbers in the amount of its high and medium items, read as
+    verify reads a sentence, keeping those of at least 3 digits or with a decimal point."""
+    found: list[str] = []
+    for item in agreement["items"]:
+        if room.tier(item) in ("high", "medium") and item.get("amount"):
+            found += [number for number in sorted(sentence_numbers(flat(item["amount"])))
+                      if (sum(ch.isdigit() for ch in number) >= 3 or "." in number) and number not in found]
+    return found
+
+
+def same_figure(number: str) -> str:
+    """A figure read with its zero cents cut, so $300,000.00 in a term answers $300,000 in prose."""
+    return re.sub(r"\.0+$", "", number)
+
+
+def figured(handle: str, wanted: list[str], paragraphs: list[list[dict]]) -> bool:
+    """Says whether some paragraph has a sentence citing the handle and words carrying one of
+    the figures wanted."""
+    wanted_set = {same_figure(number) for number in wanted}
+    for paragraph in paragraphs:
+        if any(handle == cited for sentence in paragraph for cited, _ in sentence["refs"]):
+            words = " ".join(sentence["text"] for sentence in paragraph)
+            if wanted_set & {same_figure(number) for number in sentence_numbers(words)}:
+                return True
+    return False
+
+
+def figure_block(agreement: dict) -> str:
+    """An agreement as a cover call reads it where its figures are wanted: its block and the
+    amounts of its high and medium items that carry a figure, as the notes write them."""
+    amounts = [flat(item["amount"]) for item in agreement["items"]
+               if room.tier(item) in ("high", "medium") and item.get("amount")
+               and set(sentence_numbers(flat(item["amount"]))) & set(figures(agreement))]
+    return agreement_block(agreement) + "\nFigures: " + "; ".join(dict.fromkeys(amounts))
 
 
 def answer_tokens(tagged: int) -> int:
@@ -542,10 +597,33 @@ def handle_form(sentence: dict) -> str:
 
 
 def rendered(sentence: dict) -> str:
-    """A sentence in the report: its words and the repository citations of its handles."""
+    """A sentence as the checks read it: its words and the repository citations of its handles."""
     if sentence["items"]:
         return room.cited(sentence["text"], sentence["items"])
     return sentence["text"] + "."
+
+
+def line_label(anchor: str) -> str:
+    """A section's short label: L95 for doc#l95, else the anchor's part after #."""
+    _, mark, place = anchor.rpartition("#l")
+    if mark and place.isdigit():
+        return f"L{place}"
+    return anchor.rpartition("#")[2] or anchor
+
+
+def short(sentence: dict) -> str:
+    """A sentence as report.md prints it: its words and one bracket at its end, each handle once
+    in the order the sentence cites it with its sections in the order its items list them, as
+    [A01 L3, L7; A03 L3]. The appendix's headings are the key from handle to document."""
+    body = room.clean(sentence["text"]).rstrip(" .!?") or sentence["text"]
+    if not sentence["items"]:
+        return body + "."
+    sections: dict[str, list[str]] = {}
+    for entry, (handle, _) in zip(sentence["items"], sentence["refs"]):
+        found = sections.setdefault(handle, [])
+        found += [label for label in map(line_label, entry["cites"]) if label not in found]
+    cites = "; ".join(f"{handle} {', '.join(labels)}" if labels else handle for handle, labels in sections.items())
+    return f"{body} [{cites}]."
 
 
 def cite_user(numbered: list[tuple[int, dict]], index: Room) -> str:
@@ -619,7 +697,8 @@ def cited_handles(paragraphs: list[list[dict]]) -> set[str]:
 def section_record() -> dict:
     return {"tagged": [], "groups": 0, "calls": 0, "writer_failed": False, "merge_failed": False,
             "cite_fixed": 0, "citation_failed": 0, "uncited": 0, "repaired": 0, "kept_failing": 0,
-            "coverage_reasked": [], "left_out": [], "cited": []}
+            "coverage_reasked": [], "figure_reasked": [], "left_out": [], "figured": [], "unfigured": [],
+            "cited": []}
 
 
 def write_section(question: int, found: list[dict], index: Room, gateway, model: str, usage, batch,
@@ -656,24 +735,41 @@ def write_section(question: int, found: list[dict], index: Room, gateway, model:
     if not lines_of_text(text):
         record["writer_failed"] = True
     paragraphs = settle(lines_of_text(text), heading, index, gateway, model, usage, batch, replies, record)
+    wanted = {handle: figures(index.by_handle[handle]) for handle in tagged} \
+        if question in FIGURE_QUESTIONS else {}
+    wanted = {handle: found for handle, found in wanted.items() if found}
+
+    def block(handle: str) -> str:
+        return figure_block(index.by_handle[handle]) if handle in wanted else by_handle[handle]
+
     if question in COVERED_QUESTIONS:
-        missing = [handle for handle in tagged if handle not in cited_handles(paragraphs)]
-        if missing:
+        cited = cited_handles(paragraphs)
+        missing = [handle for handle in tagged if handle not in cited]
+        bare = [handle for handle in tagged if handle in cited and handle in wanted
+                and not figured(handle, wanted[handle], paragraphs)]
+        if missing or bare:
             record["coverage_reasked"] = missing
+            record["figure_reasked"] = bare
             written = "\n".join(" ".join(handle_form(sentence) for sentence in paragraph) for paragraph in paragraphs)
-            user = cover_user(question, written, [(handle, by_handle[handle]) for handle in missing])
+            user = cover_user(question, written, [(handle, block(handle)) for handle in missing],
+                              [(handle, block(handle)) for handle in bare])
             text = room.call(gateway, model, WRITER_EFFORT, COVER_SYSTEM, user, usage, batch, replies,
-                             answer_tokens(len(missing)))
+                             answer_tokens(len(missing) + len(bare)))
             record["calls"] += 1
             paragraphs += settle(lines_of_text(text), heading, index, gateway, model, usage, batch, replies, record)
-        record["left_out"] = [handle for handle in tagged if handle not in cited_handles(paragraphs)]
+        cited = cited_handles(paragraphs)
+        record["left_out"] = [handle for handle in tagged if handle not in cited]
+        record["figured"] = [handle for handle in tagged if handle in wanted and handle in cited
+                             and figured(handle, wanted[handle], paragraphs)]
+        record["unfigured"] = [handle for handle in tagged if handle in wanted and handle in cited
+                               and handle not in record["figured"]]
     record["cited"] = sorted(cited_handles(paragraphs))
     return paragraphs, record
 
 
 def section_text(paragraphs: list[list[dict]], question: int) -> str:
     """A section's prose: each paragraph's sentences with their citations, as the model wrote them."""
-    lines = [" ".join(rendered(sentence) for sentence in paragraph) for paragraph in paragraphs if paragraph]
+    lines = [" ".join(short(sentence) for sentence in paragraph) for paragraph in paragraphs if paragraph]
     if not lines:
         return ("No section was written for this question; the agreements it bears on are listed under "
                 f"{LEFT_OUT_HEADING} in {APPENDIX}.")
@@ -734,11 +830,13 @@ def appendix_requests(found: list[dict]) -> list[tuple[str, str, list[str]]]:
 
 def left_out_line(entry: dict, found: dict[str, dict]) -> str:
     agreement = found[entry["handle"]]
+    reasons = []
     if entry["questions"]:
         named = "; ".join(f"question {q}, {QUESTIONS[q - 1]}" for q in entry["questions"])
-        why = f"tagged for {named}, and not cited there after one request to the writer"
-    else:
-        why = "cited in no section of the report"
+        reasons.append(f"tagged for {named}, and not cited there after one request to the writer")
+    if entry.get("unfigured"):
+        reasons.append(f"cited in {' and '.join(f'question {q}' for q in entry['unfigured'])} without its figures")
+    why = "; ".join(reasons) or "cited in no section of the report"
     return f"- {entry['handle']} {agreement['doc']}: {why}. {flat(agreement['paragraph'] or '')}"
 
 
@@ -777,7 +875,7 @@ def report(questions: list[int], sections: dict[int, list[list[dict]]], line: st
         parts += [f"## {SUMMARY_HEADING}", ""]
         if line:
             parts += [line, ""]
-        parts += [" ".join(rendered(sentence) for sentence in paragraph) for paragraph in material if paragraph]
+        parts += [" ".join(short(sentence) for sentence in paragraph) for paragraph in material if paragraph]
         parts.append("")
     for question in questions:
         parts += [f"## {QUESTIONS[question - 1]}", "", section_text(sections[question], question), ""]
@@ -794,25 +892,32 @@ def left_out_entries(found: list[dict], records: dict[int, dict], cited_anywhere
     for agreement in found:
         handle = agreement["handle"]
         missed = [question for question, record in records.items() if handle in record["left_out"]]
-        if missed or handle not in cited_anywhere:
-            entries.append({"handle": handle, "doc": agreement["doc"], "questions": missed})
+        bare = [question for question, record in records.items() if handle in record["unfigured"]]
+        if missed or bare or handle not in cited_anywhere:
+            entries.append({"handle": handle, "doc": agreement["doc"], "questions": missed, "unfigured": bare})
     return entries
 
 
 def coverage_losses(found: list[dict], records: dict[int, dict], cited_anywhere: set[str],
                     left_out: list[dict]) -> list[str]:
-    """The agreements neither cited nor left out, and the tagged ones neither cited in their
-    section nor left out for it."""
+    """The agreements neither cited nor left out, the tagged ones neither cited in their section
+    nor left out for it, and the tagged ones with figures in a figure question neither figured in
+    its section nor left out for it."""
     listed = {entry["handle"]: set(entry["questions"]) for entry in left_out}
+    bare = {entry["handle"]: set(entry.get("unfigured") or []) for entry in left_out}
     lost = []
     for agreement in found:
         handle = agreement["handle"]
         if handle not in cited_anywhere and handle not in listed:
             lost.append(handle)
         for question, record in records.items():
-            if question in COVERED_QUESTIONS and question in agreement["questions"] \
-                    and handle not in record["cited"] and question not in listed.get(handle, set()):
+            if question not in COVERED_QUESTIONS or question not in agreement["questions"]:
+                continue
+            if handle not in record["cited"] and question not in listed.get(handle, set()):
                 lost.append(f"{handle} question {question}")
+            elif question in FIGURE_QUESTIONS and figures(agreement) and handle in record["cited"] \
+                    and handle not in record["figured"] and question not in bare.get(handle, set()):
+                lost.append(f"{handle} question {question} figures")
     return lost
 
 

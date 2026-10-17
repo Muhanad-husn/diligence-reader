@@ -31,6 +31,10 @@ ROOMS = [
 
 TIMEOUT_SECONDS = 900
 
+# The most bytes a replayed report.md may run to with short citations: about 45 KB on KeySpan and
+# 41 KB on Meadowbrook, from 60 KB and 53 KB with the full citations.
+SIZE_LIMIT = 50_000
+
 KIND_TAGS = (("change of control", 1), ("debt", 2), ("indemn", 3), ("guarant", 3), ("compet", 4),
              ("employment", 4), ("incomplete copy", 5))
 
@@ -184,6 +188,13 @@ def test_a_full_room_in_three_levels_loses_nothing(notes_dir, room_dir, key_path
                 (paragraph["handle"], question) in left, (doc, question)
     reasked = sum(len(found["coverage_reasked"]) for found in record["sections"].values())
     assert reasked > 0 and record["left_out"]
+    # Every tagged agreement with figures in questions 1 and 2 is figured or listed for it.
+    figure_reasked = sum(len(record["sections"][q]["figure_reasked"]) for q in ("1", "2"))
+    bare = {(entry["handle"], question) for entry in record["left_out"] for question in entry["unfigured"]}
+    for q in ("1", "2"):
+        for handle in record["sections"][q]["unfigured"]:
+            assert (handle, int(q)) in bare, (handle, q)
+    assert figure_reasked > 0
     assert sum(found["repaired"] for found in record["sections"].values()) > 0
 
     # Every key fact stands in the report or the appendix: its document cited, and its quote or
@@ -200,19 +211,27 @@ def test_a_full_room_in_three_levels_loses_nothing(notes_dir, room_dir, key_path
         if (quote and quote in body) or hit(fact["match"], body):
             in_body += 1
 
-    # At most one citation per handle a sentence names, plus one per figure carrying section.
-    assert len(report.encode("utf-8")) < 150_000, len(report.encode("utf-8"))
+    # The report prints short citations only, one bracket per sentence; the appendix keeps the
+    # full ones. At most one section per handle a sentence names, plus one per figure carrying
+    # section, counted as handle sections in the bracket.
     from rlm.verify import narrative_blocks
     from rlm.write import body_lines, citations, split_sentences
+    assert citations(report) == []
+    assert len(report.encode("utf-8")) < SIZE_LIMIT, len(report.encode("utf-8"))
     most = 0
     for _, text in narrative_blocks(report):
         for line in body_lines(text):
             for sentence in split_sentences(line):
-                most = max(most, len(citations(sentence)))
-    assert most <= 6, most
+                count = 0
+                for group in re.findall(r"\[(A\d+[^\[\]]*)\]", sentence):
+                    for part in group.split(";"):
+                        count += max(1, len(re.findall(r"\bL\d+\b", part)))
+                most = max(most, count)
+    assert 0 < most <= 6, most
 
     for call in gateway.calls:
         assert call["max_tokens"] == room.risknotes.MAX_TOKENS
     print(f"\n{key_path.stem}: {len(items)} items, {len(notes)} agreements, {tagged} tagged (questions 1 to 4), "
-          f"re-asked {reasked}, left out {len(record['left_out'])}, key facts {len(key)}: in the report "
-          f"{in_body}, only in the appendix {len(key) - in_body}, calls {len(gateway.calls)}, {seconds:.0f} s")
+          f"re-asked {reasked}, figures re-asked {figure_reasked}, unfigured {len(bare)}, left out {len(record['left_out'])}, key facts {len(key)}: in the report "
+          f"{in_body}, only in the appendix {len(key) - in_body}, calls {len(gateway.calls)}, "
+          f"report {len(report.encode('utf-8'))} bytes, {seconds:.0f} s")
