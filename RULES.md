@@ -20,8 +20,6 @@ One page. Read before any work in this repository.
 4. **Money is a ceiling the code enforces.** $50 total. `LEDGER.md` is written by the code that
    makes the call. No call before its input tokens are counted and its price printed. Past the
    phase cap, the call refuses.
-5. **Kill line.** Phase 5 under 70 on sample 1 after $25 spent means the method is wrong. Stop
-   and redesign; no more dollars on the same shape.
 
 ## The two rules that stop the loop
 

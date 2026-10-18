@@ -17,6 +17,17 @@
   const AUTH = "https://openrouter.ai/auth";
   const EXCHANGE = "https://openrouter.ai/api/v1/auth/keys";
   const STAGES = ["ingest", "notes", "map", "dossier", "write", "export"];
+  // The ways of writing that run the group step, and the Anthropic API's ids, which need no
+  // OpenRouter key; the server's /api/settings names the ids it serves as "direct".
+  const TREE_MODES = ["tree", "both", "both-tree-first"];
+  const DIRECT = ["anthropic/claude-haiku-5-5", "anthropic/claude-sonnet-5-5"];
+  // Who bills each provider a task runs on, as the estimate card says it.
+  const BILLED = {
+    openrouter: "your OpenRouter credits",
+    anthropic: "the Anthropic API key the server runs with",
+    bedrock: "the AWS account the server runs with",
+    "claude-code": "nothing: a Claude Code task costs none",
+  };
   // localStorage holds the day of the last update check and the version it found, nothing else.
   const UPDATE_STORE = "diligence-reader-update-check";
   // sessionStorage holds the PKCE verifier across the one redirect to OpenRouter and back.
@@ -96,12 +107,19 @@
     };
   }
 
-  // Says whether a task the form names runs on OpenRouter, and so the run needs the key.
+  // Says whether an id is an OpenRouter id: not Claude Code's, not Bedrock's, not the Anthropic API's.
+  function onOpenRouter(id) {
+    const direct = (choices && choices.direct) || DIRECT;
+    return !id.startsWith("claude-code/") && !id.startsWith("bedrock/") && !direct.includes(id);
+  }
+
+  // Says whether a task the form names runs on OpenRouter, and so the run needs the key, as the
+  // server's needs_key says: the group step counts only where the report is built on the tree.
   function formNeedsKey() {
     const found = formSettings();
     const used = [found.notes, found.writer];
-    if (found.write) used.push(found.group);
-    return used.some((id) => !id.startsWith("claude-code/"));
+    if (TREE_MODES.includes(found.write)) used.push(found.group);
+    return used.some(onOpenRouter);
   }
 
   function fillSettings(found) {
@@ -272,6 +290,8 @@
     $("estimate-write-model").textContent = estimate.write_model;
     $("estimate-group").hidden = !estimate.group_model;
     $("estimate-group-model").textContent = estimate.group_model || "";
+    const billed = (estimate.providers || ["openrouter"]).map((name) => BILLED[name] || name);
+    $("estimate-billing").textContent = "The dollars are billed to " + billed.join(" and ") + ".";
     const tasks = $("estimate-tasks");
     tasks.textContent = "";
     for (const name of Object.keys(estimate.tasks || {})) {
@@ -440,6 +460,16 @@
     row.querySelector(".state").textContent = state;
   }
 
+  // Marks every stage still waiting before the one given as skipped, or every one when none is
+  // given: a run in levels has no ingest, map or dossier stage.
+  function skipBefore(stage) {
+    for (const name of STAGES) {
+      if (name === stage) return;
+      const row = document.querySelector('#stages [data-stage="' + name + '"]');
+      if (row && row.dataset.state === "waiting") mark(name, "skipped");
+    }
+  }
+
   function showValues() {
     $("noted").textContent = String(run.values.documents_noted || 0);
     $("dollars").textContent = "$" + Number(run.values.dollars || 0).toFixed(4);
@@ -481,6 +511,7 @@
         showValues();
         break;
       case "STEP_STARTED":
+        skipBefore(event.stepName);
         mark(event.stepName, "running");
         break;
       case "STEP_FINISHED":
@@ -489,6 +520,7 @@
       case "RUN_FINISHED":
         source.close();
         ended();
+        skipBefore(null);
         if (event.result && event.result.dollars != null) run.values.dollars = event.result.dollars;
         showValues();
         showReport();
@@ -590,7 +622,12 @@
   // Markdown is read, so no Markdown rule can change them, and put back as links after.
   function renderReport(text) {
     const citations = [];
-    const held = text.replace(CITATION, (whole, doc, anchor, bare) => {
+    // A levels report's endnote markers link to the document and first line their note names.
+    const noted = DiligenceEndnotes.link(text, (number, note) => {
+      citations.push({ whole: number, doc: note.doc, anchor: note.anchor });
+      return "XCITEX" + (citations.length - 1) + "XENDX";
+    });
+    const held = noted.replace(CITATION, (whole, doc, anchor, bare) => {
       const target = anchor !== undefined ? anchor : bare;
       const document_ = doc !== undefined ? doc : bare.slice(0, bare.indexOf("#"));
       citations.push({ whole, doc: document_.trim(), anchor: target.trim() });

@@ -17,6 +17,10 @@ from rlm.key import room_documents
 from rlm.notes import note_name
 from test_phase8_command import RoomTransport, copy_room, reply, write_ledger
 
+# This module tests the earlier pipeline, the map and the dossier, which the levels replaced as
+# the default; every test here runs on the open models saved as its settings.
+pytestmark = pytest.mark.usefixtures("earlier_pipeline")
+
 SHARE_ONLY = {
     "financial-covenants",
     "debt-change-of-control",

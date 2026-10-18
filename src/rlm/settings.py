@@ -2,13 +2,17 @@
 
 A run has three model tasks. Notes is one call per document. The group step is the tree's
 calls, in which a model keeps the findings a committee must see group by group, and the writer
-assembles the report. Settings hold one model id for each and how the report is built (write).
-The group step runs only where write names the tree.
+assembles the report. Settings hold one model id for each and how the report is built (write):
+levels, the levels pipeline of rlm.levels on notes from rlm.risknotes; tree, both or
+both-tree-first, the tree's ways; or empty, the map and the dossier. The group step runs only
+where write names the tree.
 
 Where the values come from, first to last: what the command line gives, the run's own settings
-file, the file saved on this machine, the defaults. The defaults are the open models of today,
-or Claude through Claude Code for every task when Claude Code is on the machine: Haiku 5.5 for
-the notes, Sonnet 5.5 for the group step and the writer, with the tree.
+file, the file saved on this machine, the defaults. The defaults are LEVELS_DEFAULTS: the
+levels pipeline with Haiku 5.5 on the Anthropic API for the notes and the writer, whether or not
+Claude Code is on the machine, since the pipeline's model stages do not run on Claude Code by
+default. OPEN_DEFAULTS and CLAUDE_CODE_DEFAULTS are the open models and the Claude Code models
+of the earlier pipeline, still selectable.
 
 A claude-code/ id runs on headless Claude Code, an anthropic/ or bedrock/ id of rlm.models on
 the Anthropic API or Bedrock, and every other id is an OpenRouter id. validate refuses an id
@@ -43,8 +47,17 @@ TASK_NAMES = {"notes": "notes", "group": "group step", "writer": "writer"}
 # The ways the report is built that run the tree, and so the group step.
 TREE_MODES = ("tree", "both", "both-tree-first")
 
+# The levels pipeline: risk notes, then the report written in levels (rlm.levels).
+LEVELS = "levels"
+
+# Every way of writing a setting may name; an empty one is the map and the dossier.
+WRITE_MODES = (LEVELS, *TREE_MODES)
+
+# The model the levels pipeline runs its notes and its writer on.
+LEVELS_MODEL = "anthropic/claude-haiku-5-5"
+
 # The OpenRouter models a person is offered: the five of archive/PLAN-2026-10-16.md and Sonnet 5.5. Any other id
-# OpenRouter lists may be typed in.
+# OpenRouter lists may be typed in. The page offers the Anthropic API's ids before them.
 OPEN_CHOICES = (
     "z-ai/glm-5.3-flash",
     "z-ai/glm-5.3",
@@ -93,13 +106,23 @@ CLAUDE_CODE_DEFAULTS = Settings(
 )
 
 
-# The client preset of the private service: Haiku 5.5 for the notes and Sonnet 5.5 for the group
-# step and the writer, with the tree, on Bedrock until rlm.routes puts the run on its route.
+# The defaults: the levels pipeline, Haiku 5.5 on the Anthropic API for the notes and the writer.
+# The group step does not run in it; Sonnet 5.5 stands there for a person who turns to the tree.
+LEVELS_DEFAULTS = Settings(
+    notes=LEVELS_MODEL,
+    group="anthropic/claude-sonnet-5-5",
+    writer=LEVELS_MODEL,
+    write=LEVELS,
+)
+
+
+# The client preset of the private service: the levels pipeline with Haiku 5.5 for the notes and
+# the writer, on Bedrock until rlm.routes puts the run on its route.
 SERVICE_DEFAULTS = Settings(
     notes="bedrock/claude-haiku-5-5",
     group="bedrock/claude-sonnet-5-5",
-    writer="bedrock/claude-sonnet-5-5",
-    write="both-tree-first",
+    writer="bedrock/claude-haiku-5-5",
+    write=LEVELS,
 )
 
 
@@ -110,14 +133,10 @@ def service_mode(env: dict | None = None) -> bool:
 
 
 def on_route(settings: "Settings", route: str) -> "Settings":
-    """The settings with every direct model on route. Raises KeyError for a task that is not a
-    direct model."""
-    return replace(
-        settings,
-        notes=models.route_model(settings.notes, route),
-        group=models.route_model(settings.group, route),
-        writer=models.route_model(settings.writer, route),
-    )
+    """The settings with the model of every task the run makes calls for on route; a task it
+    makes none for, as the group step outside the tree, is left as it is. Raises KeyError for a
+    used task that is not a direct model."""
+    return replace(settings, **{task: models.route_model(settings.task(task), route) for task in used_tasks(settings)})
 
 
 def claude_code_found(
@@ -132,13 +151,11 @@ def claude_code_found(
 
 
 def default_settings(claude_code: bool | None = None) -> Settings:
-    """The defaults: the client preset in the service; else Claude Code's Haiku for the notes
-    and its Sonnet for the group step and the writer when Claude Code is found, the open models
-    of today when it is not."""
+    """The defaults: the client preset in the service, else LEVELS_DEFAULTS. claude_code, whether
+    Claude Code is on the machine, does not change them."""
     if service_mode():
         return SERVICE_DEFAULTS
-    found = claude_code_found() if claude_code is None else claude_code
-    return CLAUDE_CODE_DEFAULTS if found else OPEN_DEFAULTS
+    return LEVELS_DEFAULTS
 
 
 def settings_path(env: dict | None = None) -> Path:
@@ -242,8 +259,8 @@ def validate(
     id when the claude command is not on this machine. In the service a claude-code id is
     refused whatever the machine holds, and so is an OpenRouter id.
     """
-    if settings.write is not None and settings.write not in TREE_MODES:
-        raise SettingsError(f"write is one of {', '.join(TREE_MODES)} or empty, not {settings.write}")
+    if settings.write is not None and settings.write not in WRITE_MODES:
+        raise SettingsError(f"write is one of {', '.join(WRITE_MODES)} or empty, not {settings.write}")
     service = service_mode()
     for task in used_tasks(settings):
         model = settings.task(task)

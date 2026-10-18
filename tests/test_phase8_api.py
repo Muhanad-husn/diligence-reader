@@ -38,6 +38,10 @@ from conftest import ROOT
 from rlm import cli, notes, write
 from test_phase8_command import KNOWN_MISSES, ROOM, copy_room
 
+# This module tests the earlier pipeline, the map and the dossier, which the levels replaced as
+# the default; every test here runs on the open models saved as its settings.
+pytestmark = pytest.mark.usefixtures("earlier_pipeline")
+
 GOOD_KEY = "sk-or-v1-test-GOODKEY-0123456789abcdef"
 SLOW_KEY = "sk-or-v1-test-SLOWKEY-0123456789abcdef"
 BAD_KEY = "sk-or-v1-test-BADKEY-0123456789abcdef"

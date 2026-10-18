@@ -46,6 +46,10 @@ LATER_THAN_INGEST = (
     "evidence.csv",
 )
 
+# This module tests the earlier pipeline, the map and the dossier, which the levels replaced as
+# the default; every test here runs on the open models saved as its settings.
+pytestmark = pytest.mark.usefixtures("earlier_pipeline")
+
 FAKE_REPORT = """## Executive summary
 
 The room holds one matter [cim.md | cim.md#l1].

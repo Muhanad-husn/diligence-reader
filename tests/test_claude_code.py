@@ -30,6 +30,10 @@ from test_phase8_command import copy_room, write_ledger
 from test_pick import small_room
 from test_tree import LOAN, QUOTES, built_tree, ids_in
 
+# This module tests the earlier pipeline, the map and the dossier, which the levels replaced as
+# the default; every test here runs on the open models saved as its settings.
+pytestmark = pytest.mark.usefixtures("earlier_pipeline")
+
 SONNET = "claude-code/claude-sonnet-5-5"
 HAIKU = "claude-code/claude-haiku-5-5"
 REPO = Path(__file__).resolve().parents[1]

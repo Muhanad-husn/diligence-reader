@@ -530,7 +530,8 @@ def service_run(tmp_path, monkeypatch, funding, client="acme", batch_notes=False
     room = copy_room(tmp_path)
     run_dir = tmp_path / "run"
     plain = tmp_path / "plain.json"
-    plain.write_text(json.dumps({"write": ""}), encoding="utf-8")
+    # The map and the dossier with Sonnet 5.5 writing, the service preset of the earlier pipeline.
+    plain.write_text(json.dumps({"write": "", "writer": B_SONNET}), encoding="utf-8")
     bedrock, anthropic = FakeBedrock(room_answer), FakeAnthropic(room_answer)
     code = cli.main(
         ["run", str(room), "--out", str(run_dir), "--yes", "--client", client, "--settings", str(plain), *extra],

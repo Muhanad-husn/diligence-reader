@@ -1,10 +1,26 @@
 """`diligence-reader run <room> --out <run_dir>`: one command from a data room to a verified report.
 
-The command runs the stages in order, each through its own module with that module's
-DEFAULT_MODEL: ingest, notes, map, dossier, write (one pass, which verifies its report and asks
-the model once more where it fails), then export to Word, PDF and CSV. Where the room carries
-key.json, recall is graded in code over the key's facts and written to grade.json; no rubric is
-scored and no subagent runs.
+By default the command runs the levels pipeline (`--write levels`, the default of every
+defaults set in rlm.settings): the stages are notes, write and export. notes writes each
+document of the room as text under run_dir/text/<room>, through ingest's reader for its format,
+and runs rlm.risknotes on it into run_dir/notes on the notes model; write runs rlm.levels' build
+(the paragraphs, the sections, the recommendation, the opening section and the gap step) on the
+writer model; export writes Word, PDF and CSV from report.md and appendix.md. The group step
+does not run. notes is done when notes/summary.json is there, write when report.md and
+appendix.md are and room.json counts nothing lost, export as below. notes also writes
+run_dir/sections.jsonl from the text, which the page opens a cited document from; each endnote
+of report.md names its document and the lines its sections start at, which are those sections'
+anchors. A run started again notes only the documents without a note, and the levels read back the paragraphs and replies they
+saved, so nothing is paid twice. run.json names the stages of the run. The estimate is the
+levels' own (rlm.levels.estimate_run), printed and confirmed as below. In the service the run is
+priced on each funded route with that estimate, and every call goes through the
+ServiceGateway; the notes are not sent as a batch.
+
+`--write dossier` runs the earlier pipeline. Its stages run in order, each through its own
+module: ingest, notes, map, dossier, write (one pass, which verifies its report and asks the
+model once more where it fails), then export to Word, PDF and CSV. Where the room carries
+key.json, recall is graded in code over the key's facts and written to grade.json, in either
+pipeline; no rubric is scored and no subagent runs.
 
 `--rank llm` or `--rank jev` runs the pick stage of rlm.pick in place of the map and the dossier:
 the stages are ingest, notes, pick, write and export, the room is ranked against the acquisition
@@ -78,10 +94,12 @@ from rlm import __version__
 from rlm import dossier as dossier_stage
 from rlm import export as export_stage
 from rlm import ingest as ingest_stage
+from rlm import levels as levels_stage
 from rlm import map as map_stage
 from rlm import models, quotas, routes, service, settings
 from rlm import notes as notes_stage
 from rlm import pick as pick_stage
+from rlm import risknotes
 from rlm import tree as tree_stage
 from rlm import write as write_stage
 from rlm.gateway import (
@@ -110,6 +128,12 @@ TREE_STAGES = ("ingest", "notes", "tree", "write", "export")
 
 # The stages of a run given both writers: the tree stands after the dossier.
 BOTH_STAGES = ("ingest", "notes", "map", "dossier", "tree", "write", "export")
+
+# The stages of a run of the levels pipeline.
+LEVELS_STAGES = ("notes", "write", "export")
+
+# The --write value that names the map and the dossier, which a setting names by leaving write empty.
+DOSSIER = "dossier"
 
 # The codes a failed run ends on, one per failure, each with its fix in the README.
 ERROR_CODES = (
@@ -213,8 +237,10 @@ def read_json(path: Path) -> dict | None:
 
 
 def stages_for(rank: str | None, write: str | None = None) -> tuple[str, ...]:
-    """The stages a run takes: TREE_STAGES with the tree writer, BOTH_STAGES with both writers,
-    PICK_STAGES with a ranker, STAGES otherwise."""
+    """The stages a run takes: LEVELS_STAGES with the levels, TREE_STAGES with the tree writer,
+    BOTH_STAGES with both writers, PICK_STAGES with a ranker, STAGES otherwise."""
+    if write == settings.LEVELS:
+        return LEVELS_STAGES
     if write == "tree":
         return TREE_STAGES
     if write in ("both", "both-tree-first"):
@@ -222,8 +248,11 @@ def stages_for(rank: str | None, write: str | None = None) -> tuple[str, ...]:
     return STAGES if rank is None else PICK_STAGES
 
 
-def done(stage: str, run_dir: Path) -> bool:
-    """Says whether a stage's artefact is already in the run folder."""
+def done(stage: str, run_dir: Path, write: str | None = None) -> bool:
+    """Says whether a stage's artefact is already in the run folder; write names the way the run
+    writes, whose notes and write leave their own artefacts in the levels."""
+    if write == settings.LEVELS and stage in ("notes", "write"):
+        return levels_done(stage, run_dir)
     if stage == "ingest":
         return (run_dir / "sections.jsonl").exists() and (run_dir / "index.jsonl").exists()
     if stage == "notes":
@@ -243,6 +272,21 @@ def done(stage: str, run_dir: Path) -> bool:
     if stage == "export":
         return all((run_dir / name).exists() for name in ("report.docx", "report.pdf", "evidence.csv"))
     raise ValueError(f"no such stage: {stage}")
+
+
+def levels_done(stage: str, run_dir: Path) -> bool:
+    """Says whether a levels stage is done: the notes when notes/summary.json names a document,
+    the write when report.md and appendix.md are there and room.json counts nothing lost."""
+    if stage == "notes":
+        summary = read_json(run_dir / "notes" / "summary.json")
+        return bool(summary) and summary.get("documents", 0) > 0
+    record = read_json(run_dir / "room.json")
+    return (
+        (run_dir / "report.md").exists()
+        and (run_dir / levels_stage.APPENDIX).exists()
+        and bool(record)
+        and (record.get("counter") or {}).get("lost") == 0
+    )
 
 
 def estimate(
@@ -383,22 +427,29 @@ class RunState:
         self.client = before.get("client")
         self.route = before.get("route")
         self.stage = "ingest"
+        self.stages: tuple[str, ...] | None = None
 
     def write(self, status: str, code: str | None = None) -> None:
         """Writes run.json with this stage, this status and the counts read off the run folder."""
         summary = read_json(self.run_dir / "notes-summary.json") or {}
+        noted = int(summary.get("noted", 0))
+        if self.stages == LEVELS_STAGES:
+            notes = self.run_dir / "notes"
+            noted = sum(1 for path in notes.glob("*.json") if path.name != "summary.json") if notes.is_dir() else 0
         grade = read_json(self.run_dir / "grade.json")
         state = {
             "stage": self.stage,
             "status": status,
             "code": code,
-            "documents_noted": int(summary.get("noted", 0)),
+            "documents_noted": noted,
             "dollars": round(self.carried + self.meter.dollars, 6),
             "estimate": self.estimate,
             "recall": grade["recall"] if grade else None,
             "models": self.models,
             "version": __version__,
         }
+        if self.stages is not None:
+            state["stages"] = list(self.stages)
         if self.client is not None:
             state["client"] = self.client
             state["route"] = self.route
@@ -419,7 +470,7 @@ def resolve_settings(args: argparse.Namespace) -> settings.Settings:
         "notes": args.notes_model,
         "group": args.middle_model,
         "writer": args.writer_model,
-        "write": args.write,
+        "write": "" if args.write == DOSSIER else args.write,
     }
     flags = {name: value for name, value in flags.items() if value is not None}
     if args.rank is not None and "write" not in flags:
@@ -519,12 +570,272 @@ def batch_priced(found: Estimate) -> Estimate:
     )
 
 
+def levels_estimate(
+    text_dir: Path, run_dir: Path, docs: list[str], chosen: settings.Settings, gateway
+) -> Estimate:
+    """What the levels calls still to make cost, in the shape confirm prints: the notes of the
+    documents with none yet and their paragraph calls, and the writer, each at its model. The
+    tokens are counted where the gateway counts."""
+    notes_dir = run_dir / "notes"
+    to_note = [doc for doc in docs if doc not in levels_stage.noted(notes_dir, docs)]
+    found = levels_stage.estimate_run(
+        text_dir, run_dir, notes_dir, docs, to_note, gateway, chosen.notes, chosen.writer, all_questions()
+    )
+    tasks = {}
+    notes_tokens = found["notes"]["tokens_in"] + found["paragraphs"]["tokens_in"]
+    if found["notes"]["calls"] or found["paragraphs"]["calls"]:
+        tasks["notes"] = {"model": chosen.notes, "dollars": found["notes_dollars"]}
+    tasks["writer"] = {"model": chosen.writer, "dollars": found["writer_dollars"]}
+    return Estimate(
+        notes_tokens=notes_tokens,
+        write_tokens=found["writer"]["tokens_in"],
+        dollars=found["dollars"],
+        tasks=tasks,
+    )
+
+
+class Counted:
+    """A gateway for an estimate: its free counts where the route gives one, else None, so a
+    count the route refuses falls back to the estimate made without a counter."""
+
+    def __init__(self, gateway):
+        self.gateway = gateway
+
+    def count_tokens(self, model: str, system: str, messages: list[dict]) -> int | None:
+        try:
+            return self.gateway.count_tokens(model, system, messages)
+        except Exception:
+            return None
+
+
+def all_questions() -> list[int]:
+    """Every buyer question, 1 to 5, which a run of the product writes."""
+    return list(range(1, len(levels_stage.QUESTIONS) + 1))
+
+
+def run_levels(
+    args: argparse.Namespace,
+    room: Path,
+    run_dir: Path,
+    chosen: settings.Settings,
+    state: RunState,
+    meter: Meter,
+    gateway: Gateway | None,
+    config: routes.RouteConfig | None,
+    phase: int,
+) -> None:
+    """Runs the levels stages not yet done: the room as text, the notes, the write, the export.
+    config is the service's configuration, None outside the service. Raises on a failure, as
+    run does."""
+    state.stages = LEVELS_STAGES
+    state.stage = "notes"
+    text_dir = run_dir / levels_stage.TEXT_DIR / room.name
+    notes_dir = run_dir / "notes"
+    docs = levels_stage.text_room(room, text_dir)
+    # The page opens a cited document from sections.jsonl.
+    levels_stage.write_sections(text_dir, docs, run_dir)
+    notes_left = not done("notes", run_dir, settings.LEVELS)
+    write_left = not done("write", run_dir, settings.LEVELS)
+    allowed: list[str] = []
+    if config is not None:
+        inner = gateway if gateway is not None else Gateway()
+        estimates = {}
+        for route, status in config.funding.items():
+            if status != routes.OFF:
+                estimates[route] = levels_estimate(
+                    text_dir, run_dir, docs, settings.on_route(chosen, route), Counted(inner)
+                ).dollars
+        allowed = bedrock_gated(routes.allowed(config, estimates), chosen, config)
+        state.route = allowed[0]
+        chosen = settings.on_route(chosen, state.route)
+        state.models = chosen.to_dict()
+        print(
+            f"route: {state.route} for client {state.client}, of "
+            + ", ".join(f"{route} ${dollars:.2f}" for route, dollars in estimates.items())
+        )
+        gateway = inner
+    if notes_left or write_left:
+        gateway = gateway_for(chosen, gateway)
+        state.stage = "notes" if notes_left else "write"
+        found = levels_estimate(text_dir, run_dir, docs, chosen, gateway)
+        state.estimate = round(found.dollars, 6)
+        state.write("running")
+        confirm(found, args.yes)
+    if config is not None:
+        gateway.region = config.region
+        gateway.profile = config.bedrock_profile
+        gateway = service.ServiceGateway(
+            gateway,
+            client=state.client,
+            run=run_dir.resolve().name,
+            config=config,
+            routes=allowed,
+            replies=run_dir / "calls.jsonl",
+        )
+
+    state.stage = "notes"
+    if notes_left:
+        state.write("running")
+        risknotes.run(
+            text_dir, notes_dir, docs, gateway, meter, phase, chosen.notes, risknotes.DEFAULT_EFFORT, keep=True
+        )
+        if not done("notes", run_dir, settings.LEVELS):
+            raise Stopped("empty-reply", "no document of the room was noted")
+
+    state.stage = "write"
+    if write_left:
+        state.write("running")
+        levels_stage.build(
+            notes_dir, text_dir, run_dir, gateway, meter, phase, chosen.notes, chosen.writer, all_questions(), docs,
+            risknotes.WORKERS, {"dollars": state.estimate},
+        )
+        if has_key(room):
+            grade_recall(room, run_dir / "report.md", run_dir, "grade.json")
+
+    state.stage = "export"
+    if not done("export", run_dir):
+        state.write("running")
+        for path in export_stage.export(run_dir).values():
+            print(path)
+
+
 def service_settings(chosen: settings.Settings) -> None:
     """Refuses, in the service, settings whose tasks are not all Claude on a route."""
     for task in settings.used_tasks(chosen):
         model = chosen.task(task)
         if not models.known_direct(model):
             raise Stopped("bad-settings", settings.refusal(model, task))
+
+
+def run_earlier(
+    args: argparse.Namespace,
+    room: Path,
+    run_dir: Path,
+    chosen: settings.Settings,
+    state: RunState,
+    meter: Meter,
+    gateway: Gateway | None,
+    config: routes.RouteConfig | None,
+    phase: str,
+    stage_argv: list[str],
+) -> None:
+    """Runs the stages of the earlier pipeline not yet done: ingest, notes, then the map and the
+    dossier, the tree or the pick, then the write and the export. config is the service's
+    configuration, None outside the service. Raises on a failure, as run does."""
+    in_service = config is not None
+    if not done("ingest", run_dir):
+        state.write("running")
+        print(ingest_stage.coverage_line(ingest_stage.ingest(room, run_dir)))
+
+    notes_left = not done("notes", run_dir)
+    write_left = not done("write", run_dir)
+    if in_service:
+        estimates = route_estimates(room, run_dir, notes_left, write_left, chosen, config)
+        allowed = bedrock_gated(routes.allowed(config, estimates), chosen, config)
+        state.route = allowed[0]
+        chosen = settings.on_route(chosen, state.route)
+        state.models = chosen.to_dict()
+        print(
+            f"route: {state.route} for client {state.client}, of "
+            + ", ".join(f"{route} ${dollars:.2f}" for route, dollars in estimates.items())
+        )
+    if notes_left or write_left:
+        state.stage = "notes" if notes_left else "write"
+        found = estimate(
+            room, run_dir, notes_left, write_left, chosen,
+            config.bedrock_profile if in_service else models.DEFAULT_PROFILE,
+        )
+        if in_service and batch_notes(config, state.route):
+            found = batch_priced(found)
+        state.estimate = round(found.dollars, 6)
+        state.write("running")
+        confirm(found, args.yes)
+        gateway = gateway_for(chosen, gateway, args.rank is not None)
+    if in_service:
+        inner = gateway if gateway is not None else Gateway()
+        inner.region = config.region
+        inner.profile = config.bedrock_profile
+        gateway = service.ServiceGateway(
+            inner,
+            client=state.client,
+            run=run_dir.resolve().name,
+            config=config,
+            routes=allowed,
+            replies=run_dir / "calls.jsonl",
+        )
+
+    mode = chosen.write
+    state.stage = "notes"
+    if notes_left:
+        state.write("running")
+        notes_argv = [*stage_argv, "--model", chosen.notes]
+        if in_service and batch_notes(config, state.route):
+            notes_argv.append("--batch")
+        if notes_stage.main(notes_argv, gateway=gateway, ledger=meter) != 0:
+            raise Stopped("unexpected", "the notes pass did not start")
+        if not done("notes", run_dir):
+            raise Stopped("empty-reply", "no document of the room was noted")
+
+    if mode == "tree":
+        state.stage = "tree"
+        if not done("tree", run_dir):
+            state.write("running")
+            tree_argv = [str(room), str(run_dir), "--phase", phase, "--model", chosen.group]
+            if tree_stage.main(tree_argv, gateway=gateway, ledger=meter) != 0:
+                raise Stopped("unexpected", "the tree did not run")
+    elif args.rank is None:
+        state.stage = "map"
+        if not done("map", run_dir):
+            state.write("running")
+            if map_stage.main([str(room), str(run_dir)]) != 0:
+                raise Stopped("unexpected", "the map did not run")
+
+        state.stage = "dossier"
+        if not done("dossier", run_dir):
+            state.write("running")
+            if dossier_stage.main([str(room), str(run_dir)]) != 0:
+                raise Stopped("unexpected", "the dossier did not run")
+
+        if mode in ("both", "both-tree-first"):
+            state.stage = "tree"
+            if not done("tree", run_dir):
+                state.write("running")
+                tree_argv = [str(room), str(run_dir), "--phase", phase, "--model", chosen.group]
+                if tree_stage.main(tree_argv, gateway=gateway, ledger=meter) != 0:
+                    raise Stopped("unexpected", "the tree did not run")
+    else:
+        state.stage = "pick"
+        if not done("pick", run_dir):
+            state.write("running")
+            pick_argv = [str(room), str(run_dir), "--arm", args.rank, "--deal", args.deal, "--phase", phase]
+            if pick_stage.main(pick_argv, gateway=gateway, ledger=meter) != 0:
+                raise Stopped("unexpected", "the pick did not run")
+
+    state.stage = "write"
+    if write_left:
+        state.write("running")
+        grader = grade_recall if has_key(room) else None
+        write_argv = [
+            *stage_argv, "--model", chosen.writer, "--models-line", settings.models_line(chosen)
+        ]
+        if mode == "tree":
+            write_argv.append("--tree")
+        elif mode in ("both", "both-tree-first"):
+            write_argv.append("--both")
+            if mode == "both-tree-first":
+                write_argv.append("--tree-first")
+        elif args.rank is not None:
+            write_argv.append("--pick")
+        if write_stage.main(write_argv, gateway=gateway, ledger=meter, grader=grader) != 0:
+            raise Stopped("unexpected", "the write did not start")
+        if not done("write", run_dir):
+            raise Stopped("verify-failed", "the report failed the verifier after its one re-ask")
+
+    state.stage = "export"
+    if not done("export", run_dir):
+        state.write("running")
+        for path in export_stage.export(run_dir).values():
+            print(path)
 
 
 def run(args: argparse.Namespace, gateway: Gateway | None, ledger: Ledger | None) -> int:
@@ -558,6 +869,9 @@ def run(args: argparse.Namespace, gateway: Gateway | None, ledger: Ledger | None
             raise Stopped("bad-settings", str(exc)) from exc
         state.models = chosen.to_dict()
         state.stage = "ingest"
+        if chosen.write == settings.LEVELS:
+            state.stages = LEVELS_STAGES
+            state.stage = LEVELS_STAGES[0]
         if in_service:
             if not (args.client or "").strip():
                 raise Stopped("bad-settings", "a run of the service names its client with --client")
@@ -567,119 +881,10 @@ def run(args: argparse.Namespace, gateway: Gateway | None, ledger: Ledger | None
         if in_service:
             service_settings(chosen)
 
-        if not done("ingest", run_dir):
-            state.write("running")
-            print(ingest_stage.coverage_line(ingest_stage.ingest(room, run_dir)))
-
-        notes_left = not done("notes", run_dir)
-        write_left = not done("write", run_dir)
-        if in_service:
-            estimates = route_estimates(room, run_dir, notes_left, write_left, chosen, config)
-            allowed = bedrock_gated(routes.allowed(config, estimates), chosen, config)
-            state.route = allowed[0]
-            chosen = settings.on_route(chosen, state.route)
-            state.models = chosen.to_dict()
-            print(
-                f"route: {state.route} for client {state.client}, of "
-                + ", ".join(f"{route} ${dollars:.2f}" for route, dollars in estimates.items())
-            )
-        if notes_left or write_left:
-            state.stage = "notes" if notes_left else "write"
-            found = estimate(
-                room, run_dir, notes_left, write_left, chosen,
-                config.bedrock_profile if in_service else models.DEFAULT_PROFILE,
-            )
-            if in_service and batch_notes(config, state.route):
-                found = batch_priced(found)
-            state.estimate = round(found.dollars, 6)
-            state.write("running")
-            confirm(found, args.yes)
-            gateway = gateway_for(chosen, gateway, args.rank is not None)
-        if in_service:
-            inner = gateway if gateway is not None else Gateway()
-            inner.region = config.region
-            inner.profile = config.bedrock_profile
-            gateway = service.ServiceGateway(
-                inner,
-                client=state.client,
-                run=run_dir.resolve().name,
-                config=config,
-                routes=allowed,
-                replies=run_dir / "calls.jsonl",
-            )
-
-        mode = chosen.write
-        state.stage = "notes"
-        if notes_left:
-            state.write("running")
-            notes_argv = [*stage_argv, "--model", chosen.notes]
-            if in_service and batch_notes(config, state.route):
-                notes_argv.append("--batch")
-            if notes_stage.main(notes_argv, gateway=gateway, ledger=meter) != 0:
-                raise Stopped("unexpected", "the notes pass did not start")
-            if not done("notes", run_dir):
-                raise Stopped("empty-reply", "no document of the room was noted")
-
-        if mode == "tree":
-            state.stage = "tree"
-            if not done("tree", run_dir):
-                state.write("running")
-                tree_argv = [str(room), str(run_dir), "--phase", phase, "--model", chosen.group]
-                if tree_stage.main(tree_argv, gateway=gateway, ledger=meter) != 0:
-                    raise Stopped("unexpected", "the tree did not run")
-        elif args.rank is None:
-            state.stage = "map"
-            if not done("map", run_dir):
-                state.write("running")
-                if map_stage.main([str(room), str(run_dir)]) != 0:
-                    raise Stopped("unexpected", "the map did not run")
-
-            state.stage = "dossier"
-            if not done("dossier", run_dir):
-                state.write("running")
-                if dossier_stage.main([str(room), str(run_dir)]) != 0:
-                    raise Stopped("unexpected", "the dossier did not run")
-
-            if mode in ("both", "both-tree-first"):
-                state.stage = "tree"
-                if not done("tree", run_dir):
-                    state.write("running")
-                    tree_argv = [str(room), str(run_dir), "--phase", phase, "--model", chosen.group]
-                    if tree_stage.main(tree_argv, gateway=gateway, ledger=meter) != 0:
-                        raise Stopped("unexpected", "the tree did not run")
+        if chosen.write == settings.LEVELS:
+            run_levels(args, room, run_dir, chosen, state, meter, gateway, config, int(phase))
         else:
-            state.stage = "pick"
-            if not done("pick", run_dir):
-                state.write("running")
-                pick_argv = [str(room), str(run_dir), "--arm", args.rank, "--deal", args.deal, "--phase", phase]
-                if pick_stage.main(pick_argv, gateway=gateway, ledger=meter) != 0:
-                    raise Stopped("unexpected", "the pick did not run")
-
-        state.stage = "write"
-        if write_left:
-            state.write("running")
-            grader = grade_recall if has_key(room) else None
-            write_argv = [
-                *stage_argv, "--model", chosen.writer, "--models-line", settings.models_line(chosen)
-            ]
-            if mode == "tree":
-                write_argv.append("--tree")
-            elif mode in ("both", "both-tree-first"):
-                write_argv.append("--both")
-                if mode == "both-tree-first":
-                    write_argv.append("--tree-first")
-            elif args.rank is not None:
-                write_argv.append("--pick")
-            if write_stage.main(write_argv, gateway=gateway, ledger=meter, grader=grader) != 0:
-                raise Stopped("unexpected", "the write did not start")
-            if not done("write", run_dir):
-                raise Stopped("verify-failed", "the report failed the verifier after its one re-ask")
-
-        state.stage = "export"
-        if not done("export", run_dir):
-            state.write("running")
-            for path in export_stage.export(run_dir).values():
-                print(path)
+            run_earlier(args, room, run_dir, chosen, state, meter, gateway, config, phase, stage_argv)
     except Exception as exc:
         code = code_of(exc)
         state.write("failed", code)
@@ -731,24 +936,26 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     runner.add_argument(
         "--write",
-        choices=("tree", "both", "both-tree-first"),
+        choices=(settings.LEVELS, "tree", "both", "both-tree-first", DOSSIER),
         default=None,
-        help="tree: models read the notes in groups and keep what the report reads, in place of the "
-        "map; both: the report reads the dossier digest and the tree's findings it lacks; "
-        "both-tree-first: the same, the tree's findings first",
+        help="levels, the default: risk notes, then one paragraph per agreement and one section per "
+        "buyer question; tree: models read the notes in groups and keep what the report reads, in "
+        "place of the map; both: the report reads the dossier digest and the tree's findings it "
+        "lacks; both-tree-first: the same, the tree's findings first; dossier: the map and the dossier",
     )
     runner.add_argument(
         "--notes-model",
         dest="notes_model",
         default=None,
-        help="the model of the notes: an OpenRouter id or claude-code/<model>; the saved or default "
-        "model when left off",
+        help="the model of the notes: an anthropic/ or bedrock/ id, an OpenRouter id or "
+        "claude-code/<model>; the saved or default model when left off",
     )
     runner.add_argument(
         "--middle-model",
         dest="middle_model",
         default=None,
-        help="the model of the group step, which runs with --write tree or both; same choices as --notes-model",
+        help="the model of the group step, which runs with --write tree or both and not in the levels; "
+        "same choices as --notes-model",
     )
     runner.add_argument(
         "--writer-model",

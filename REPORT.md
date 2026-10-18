@@ -15,8 +15,9 @@ Code never ranks, cuts or assembles what a model wrote. It turns the model's han
 citations, checks each figure and certainty word against the source, asks back once, and lists
 what is still missing in the appendix.
 
-The web page, the `diligence-reader run` command and the Docker image still run the 0.8.0
-pipeline. The levels pipeline runs from the module command only.
+`diligence-reader run`, the web page and the Docker image run it by default. A run in the image
+needs a paying route first: the founder's yes for the self-paid Anthropic API route, or the
+Bedrock quotas.
 
 ## 1. The bar
 
@@ -67,14 +68,13 @@ One rerun that left it out paid $0.72 again.
 
 ## 5. What still stands against it
 
-- The levels pipeline is not yet in the web page, the command or the Docker image.
+- A run in the Docker image stops on `no-route` until the founder's yes or the Bedrock quotas.
 - The report body runs 82 to 102 KB.
 - The opening section repeats some debt points from question 2.
-- Bedrock: the Claude 5.5 quota is at 0 on the AWS account. The request to AWS is open (public
-  issue #166). A one-time Bedrock check, capped at $1, waits on it.
+- Bedrock: the Claude 5.5 quota is at 0 on the AWS account. The request to AWS is open. A one-time Bedrock check, capped at $1, waits on it.
 
-Recommendation: wire the levels pipeline into the web page and the command next, since those
-are the paths a user reaches first.
+Recommendation: press AWS on the quotas. Bedrock is credit-funded, so the raise opens the image
+with no self-paid spend.
 
 ## 6. Credit
 

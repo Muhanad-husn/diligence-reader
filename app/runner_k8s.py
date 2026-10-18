@@ -12,6 +12,11 @@ run, so a retry sends the key again. The Job holds the key in its own memory and
 gateway with it; it is never set in an environment, written to a file or logged. The run's
 model settings are in the run folder as models.json and the Job passes them to the command.
 
+The Anthropic API key reaches a Job only from a Kubernetes Secret: where a secret is named
+(anthropic_secret, else RLM_K8S_ANTHROPIC_SECRET, which the chart writes from its values), the
+Job's ANTHROPIC_API_KEY is a secretKeyRef to that secret's key (anthropic_secret_key, else
+RLM_K8S_ANTHROPIC_SECRET_KEY, else ANTHROPIC_API_KEY). The key itself is never in the Job.
+
 A watcher thread per run reads the Job's status every poll seconds and deletes the Job, with its
 pod, when it has succeeded or failed.
 """
@@ -44,6 +49,9 @@ LABELS = {"app.kubernetes.io/name": "diligence-reader", "app.kubernetes.io/compo
 # The seconds a finished Job is kept by Kubernetes itself if the API is gone before it deletes it.
 TTL_SECONDS = 3600
 
+# The key of the Anthropic secret that holds the key, where none is named.
+ANTHROPIC_SECRET_KEY = "ANTHROPIC_API_KEY"
+
 
 class Handover(BaseModel):
     token: str
@@ -64,6 +72,8 @@ class KubernetesRunner:
         api_url: str | None = None,
         transport: httpx.BaseTransport | None = None,
         poll: float = 2.0,
+        anthropic_secret: str | None = None,
+        anthropic_secret_key: str | None = None,
     ):
         env = os.environ
         if server is None:
@@ -79,6 +89,10 @@ class KubernetesRunner:
             volume_mounts if volume_mounts is not None else json.loads(env.get("RLM_K8S_VOLUME_MOUNTS", "[]"))
         )
         self.api_url = (api_url or env.get("RLM_K8S_API_URL", "http://localhost:8000")).rstrip("/")
+        self.anthropic_secret = (anthropic_secret or env.get("RLM_K8S_ANTHROPIC_SECRET", "")).strip() or None
+        self.anthropic_secret_key = (
+            anthropic_secret_key or env.get("RLM_K8S_ANTHROPIC_SECRET_KEY", "") or ANTHROPIC_SECRET_KEY
+        ).strip()
         self.poll = poll
         ca = self.account_dir / "ca.crt"
         verify: ssl.SSLContext | bool = True
@@ -127,8 +141,20 @@ class KubernetesRunner:
             found += ["--phase", "8"]
         return found
 
+    def env(self, token: str) -> list[dict]:
+        """The Job's environment: the one-time token, the service switch, and the Anthropic key as
+        a reference to its secret where one is named."""
+        # Every Job is a run of the private service, which never runs Claude Code.
+        found = [{"name": "RLM_RUN_TOKEN", "value": token}, {"name": "RLM_SERVICE", "value": "1"}]
+        if self.anthropic_secret:
+            found.append({
+                "name": "ANTHROPIC_API_KEY",
+                "valueFrom": {"secretKeyRef": {"name": self.anthropic_secret, "key": self.anthropic_secret_key}},
+            })
+        return found
+
     def job(self, name: str, run_id: str, room: Path, run_dir: Path, token: str) -> dict:
-        """The Job for one run: the API's image and volumes, the one-time token, never the key."""
+        """The Job for one run: the API's image and volumes, the one-time token, never a key."""
         return {
             "apiVersion": "batch/v1",
             "kind": "Job",
@@ -149,11 +175,7 @@ class KubernetesRunner:
                                 "imagePullPolicy": self.pull_policy,
                                 "command": ["python", "-m", "app.runner_k8s"],
                                 "args": self.args(room, run_dir),
-                                # Every Job is a run of the private service, which never runs Claude Code.
-                                "env": [
-                                    {"name": "RLM_RUN_TOKEN", "value": token},
-                                    {"name": "RLM_SERVICE", "value": "1"},
-                                ],
+                                "env": self.env(token),
                                 "volumeMounts": self.volume_mounts,
                             }
                         ],

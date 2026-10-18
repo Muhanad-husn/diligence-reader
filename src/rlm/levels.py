@@ -72,6 +72,10 @@ Code checks only:
 --docs) and the three levels, and writes run_dir/report.md, appendix.md and room.json.
 --from-notes reuses a risknotes out_dir. --questions writes only the named questions and no
 level 3. One estimate of every call is printed first, and without --yes nothing is sent.
+
+`diligence-reader run` (rlm.cli) runs the same steps on a room of any format the command reads:
+text_room first writes each document as the text risknotes reads, through ingest's reader for
+its format, and estimate_run prices the calls still to make.
 """
 
 from __future__ import annotations
@@ -85,8 +89,11 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from rlm import risknotes, room
+from rlm import ingest, risknotes, room
 from rlm.coverage import flat
+from rlm.key import room_documents
+from rlm.notes import note_name
+from rlm.sections import to_record
 from rlm.gateway import PHASE_CAPS, CapExceeded, Gateway, Ledger, api_price, estimate_tokens, price, priced
 from rlm.risknotes import QUESTION_TAGS, QUESTIONS
 from rlm.verify import days_of, sentence_numbers, source_numbers, strip_citations
@@ -147,6 +154,13 @@ NOTES_PARAGRAPH_TOKENS = 400
 # estimate. Not measured.
 FIX_INPUT_TOKENS = 8_000
 SECTION_TOKENS = 3_000
+
+# The folder of a run folder that holds the room's documents as text, under the room's own name.
+TEXT_DIR = "text"
+
+# The formats risknotes reads as they are; a document of any other format is read by ingest and
+# written as text.
+TEXT_SUFFIXES = (".txt", ".md")
 
 SUMMARY_HEADING = HEADINGS[0]
 LEFT_OUT_HEADING = "Left out of the report"
@@ -1394,6 +1408,109 @@ def fresh_writer_estimate(documents: int, questions: list[int]) -> tuple[int, in
     return tokens_in, tokens_out, calls
 
 
+def estimate_run(room_dir: Path, run_dir: Path, notes_dir: Path, docs: list[str] | None, to_note: list[str],
+                 gateway, model: str, writer_model: str, questions: list[int]) -> dict:
+    """The calls, tokens and dollars of a run still to make. With documents to_note, those notes
+    are counted the way risknotes counts them, with the paragraph a fresh note writes, and the
+    writer is estimated for a room of len(docs) documents with no notes yet. With none, the
+    notes in notes_dir (docs only, where given) are read, and the paragraph calls they still
+    need and the writer are counted on them."""
+    if to_note:
+        notes_in, notes_out, notes_calls = risknotes.estimate(room_dir, to_note, gateway, model)
+        notes_out += NOTES_PARAGRAPH_TOKENS * len(to_note)
+        para_in = para_out = para_calls = 0
+        documents = len(docs) if docs else len(to_note)
+        write_in, write_out, write_calls = fresh_writer_estimate(documents, questions)
+    else:
+        notes = load(notes_dir, docs)
+        items, _, _, _, _ = room.prepare(notes, room_dir)
+        found = agreements(notes, items)
+        for agreement in found:
+            given = note_paragraph(agreement["note"]) or saved_paragraph(run_dir, agreement["doc"])
+            if given:
+                agreement.update(given)
+        asked = to_ask(found, run_dir)
+        notes_in = notes_out = notes_calls = 0
+        para_in, para_out = paragraph_estimate(asked, gateway, model)
+        para_calls = len(asked)
+        write_in, write_out, write_calls = writer_estimate(found, questions, gateway, writer_model)
+        documents = len(notes)
+    first = price(model, notes_in + para_in, notes_out + para_out)
+    second = price(writer_model, write_in, write_out)
+    return {"notes": {"calls": notes_calls, "tokens_in": notes_in, "tokens_out": notes_out},
+            "paragraphs": {"calls": para_calls, "tokens_in": para_in, "tokens_out": para_out},
+            "writer": {"calls": write_calls, "tokens_in": write_in, "tokens_out": write_out},
+            "documents": documents,
+            "notes_dollars": round(first, 6),
+            "writer_dollars": round(second, 6),
+            "dollars": round(first + second, 6)}
+
+
+# ---------------------------------------------------------------- the room as text
+
+
+def text_name(relative: str) -> str:
+    """The name a document of the room has as text: its own where risknotes reads its format,
+    else its name with .txt after it."""
+    return relative if Path(relative).suffix.lower() in TEXT_SUFFIXES else f"{relative}.txt"
+
+
+def text_of(path: Path, relative: str) -> str:
+    """A document as text: every section ingest's reader gives it, in order, one block each,
+    blocks separated by a blank line. Raises ingest.UnreadableFile where the reader fails."""
+    try:
+        sections, _, _ = ingest.read_document(path, relative)
+    except Exception as exc:
+        raise ingest.UnreadableFile(f"{relative}: {type(exc).__name__}: {exc}") from exc
+    return "\n\n".join(section.text.strip("\n") for section in sections if section.text.strip()) + "\n"
+
+
+def text_room(room_dir: Path, out_dir: Path) -> list[str]:
+    """Writes the room's documents under out_dir as the text risknotes and the levels read, and
+    returns their names, sorted. The documents are rlm.key.room_documents', in any folder of the
+    room. A text or markdown document is read by ingest's reader, so a file it cannot read stops
+    here too, and is copied byte for byte under its own path; any other is written as text_of it
+    under text_name. A document already written is not read again, so a run started again reads
+    nothing twice. Raises ingest.UnreadableFile naming the first file a reader cannot read."""
+    room_dir, out_dir = Path(room_dir), Path(out_dir)
+    names = []
+    for relative in sorted(room_documents(room_dir).values()):
+        source = room_dir / relative
+        name = text_name(relative)
+        target = out_dir / name
+        names.append(name)
+        if target.is_file():
+            continue
+        if name == relative:
+            text_of(source, relative)
+            data = source.read_bytes()
+        else:
+            data = text_of(source, relative).encode("utf-8")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        aside = target.with_name(target.name + ".part")
+        aside.write_bytes(data)
+        aside.replace(target)
+    return sorted(names)
+
+
+def write_sections(text_dir: Path, docs: list[str], run_dir: Path) -> int:
+    """Writes run_dir/sections.jsonl from the room as text: every section ingest's text reader
+    gives each document of docs, with the anchors the citations of the report resolve to, so the
+    page opens a cited document. Returns the sections written."""
+    records = []
+    for doc in docs:
+        sections, _, _ = ingest.read_document(Path(text_dir) / doc, doc)
+        records += [to_record(section) for section in sections]
+    records.sort(key=lambda record: (record["doc"], record["ordinal"]))
+    ingest.write_records(run_dir, records)
+    return len(records)
+
+
+def noted(notes_dir: Path, docs: list[str]) -> list[str]:
+    """The documents of docs whose note is in notes_dir."""
+    return [doc for doc in docs if (Path(notes_dir) / note_name(doc)).is_file()]
+
+
 # ---------------------------------------------------------------- the command
 
 
@@ -1451,19 +1568,8 @@ def main(argv: list[str], gateway: Gateway | None = None, ledger=None) -> int:
         gateway = Gateway()
     if args.from_notes:
         notes_dir = Path(args.from_notes)
-        notes = load(notes_dir, args.docs)
-        items, _, _, _, _ = room.prepare(notes, room_dir)
-        found = agreements(notes, items)
-        for agreement in found:
-            given = note_paragraph(agreement["note"]) or saved_paragraph(run_dir, agreement["doc"])
-            if given:
-                agreement.update(given)
-        asked = to_ask(found, run_dir)
-        notes_in = notes_out = notes_calls = 0
-        para_in, para_out = paragraph_estimate(asked, gateway, args.model)
-        para_calls = len(asked)
-        write_in, write_out, write_calls = writer_estimate(found, questions, gateway, args.writer_model)
-        documents = len(notes)
+        found = estimate_run(room_dir, run_dir, notes_dir, args.docs, [], gateway, args.model, args.writer_model,
+                             questions)
     else:
         notes_dir = run_dir / "notes"
         docs = args.docs or room.room_docs(room_dir)
@@ -1471,17 +1577,15 @@ def main(argv: list[str], gateway: Gateway | None = None, ledger=None) -> int:
         if missing:
             print("not in the room: " + ", ".join(missing))
             return 2
-        notes_in, notes_out, notes_calls = risknotes.estimate(room_dir, docs, gateway, args.model)
-        notes_out += NOTES_PARAGRAPH_TOKENS * len(docs)
-        para_in = para_out = para_calls = 0
-        write_in, write_out, write_calls = fresh_writer_estimate(len(docs), questions)
-        documents = len(docs)
+        found = estimate_run(room_dir, run_dir, notes_dir, docs, docs, gateway, args.model, args.writer_model,
+                             questions)
+    notes_calls, notes_in, notes_out = (found["notes"][key] for key in ("calls", "tokens_in", "tokens_out"))
+    para_calls, para_in, para_out = (found["paragraphs"][key] for key in ("calls", "tokens_in", "tokens_out"))
+    write_calls, write_in, write_out = (found["writer"][key] for key in ("calls", "tokens_in", "tokens_out"))
+    documents = found["documents"]
     first = price(args.model, notes_in + para_in, notes_out + para_out)
     second = price(args.writer_model, write_in, write_out)
-    estimates = {"notes": {"calls": notes_calls, "tokens_in": notes_in, "tokens_out": notes_out},
-                 "paragraphs": {"calls": para_calls, "tokens_in": para_in, "tokens_out": para_out},
-                 "writer": {"calls": write_calls, "tokens_in": write_in, "tokens_out": write_out},
-                 "dollars": round(first + second, 6)}
+    estimates = {key: found[key] for key in ("notes", "paragraphs", "writer", "dollars")}
     print(f"estimate: {documents} documents, questions {','.join(map(str, questions))}, "
           f"{notes_calls + para_calls + write_calls} calls; notes {notes_calls} calls and paragraphs {para_calls} "
           f"calls, {notes_in + para_in} tokens in, {notes_out + para_out} tokens out, "

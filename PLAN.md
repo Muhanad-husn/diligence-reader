@@ -32,9 +32,12 @@ A rerun of a room passes `--from-notes <earlier run_dir>`, so saved notes are no
 The Anthropic API and Bedrock routes, the batch path and the client preset are in the private
 repository only. The licence stays Apache-2.0.
 
-**Not yet wired.** The web page, `diligence-reader run` and the Docker image still run the 0.8.0
-pipeline (ingest, notes, map, dossier, write, verify). The levels pipeline runs from the module
-command only.
+**The product runs it.** `diligence-reader run`, the web page and the Docker image run the levels
+pipeline by default (stages notes, write, export). The 0.8.0 pipeline stays selectable with
+`--write dossier`, `tree`, `both` or `both-tree-first`. The Docker image runs as the MergeSeat service, which pays only from a credit-funded route. Its
+configuration, `deploy/service.json`, marks the Anthropic API route self-paid and Bedrock's 5.5
+quotas unconfirmed, so a run in the image stops on `no-route` until one of two things happens:
+the founder's yes (`allow_self_paid: true`) or AWS raising the Bedrock quotas.
 
 ## 2. The method
 
@@ -109,8 +112,8 @@ The levels pipeline uses one model on one route.
 
 Pipeline model stages never run on the Claude Code subscription (founder, 2026-10-15).
 
-The 0.8.0 pipeline defaults still apply to the web page, the command and the Docker image: GLM 5.3
-Flash for the notes and GLM 5.3 for the writer, on OpenRouter or Claude Code. Detail is in
+The 0.8.0 pipeline, when chosen, keeps its presets: GLM 5.3 Flash for the notes and GLM 5.3 for
+the writer on OpenRouter, or Haiku and Sonnet on Claude Code for development only. Detail is in
 `archive/PLAN-2026-10-16.md` section 5.
 
 ## 6. Money
@@ -125,14 +128,15 @@ Flash for the notes and GLM 5.3 for the writer, on OpenRouter or Claude Code. De
 
 ## 7. Open
 
-a. Wire the levels pipeline into the web page, the `diligence-reader run` command and the Docker
-   image. Until then all three run 0.8.0.
-b. Bedrock quotas. Claude 5.5 quotas read 0 on the AWS account. The request to AWS is open, public
-   issue #166. The one-time Bedrock check, capped at $1, waits on it.
+a. A paying route for the image. The Anthropic API route is self-paid and waits on the founder's
+   yes; Bedrock waits on b.
+b. Bedrock quotas. Claude 5.5 quotas read 0 on the AWS account. The request to AWS is open. The
+   one-time Bedrock check, capped at $1, waits on it.
 c. Report length and repeated points. The report body runs 82 to 102 KB. The opening section
    repeats some debt points from question 2.
 
-**Recommendation: do (a) first.** The deployed pipeline cannot be reached from the product yet.
+**Recommendation: settle (a) by (b).** Bedrock is credit-funded, so the quota raise opens the image
+without any self-paid spend.
 
 ## 8. Decisions that still bind
 

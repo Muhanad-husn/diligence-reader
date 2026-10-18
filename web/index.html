@@ -25,7 +25,7 @@
 <main>
   <section class="card" id="key-card">
     <h2>1. OpenRouter key</h2>
-    <p class="muted">The key stays in this page's memory and goes with each run. It is not saved; a reload forgets it.</p>
+    <p class="muted">The key stays in this page's memory and goes with each run. It is not saved; a reload forgets it. A run whose models are all anthropic/ needs none: it runs on the Anthropic API key the server was started with.</p>
     <div class="row">
       <button id="sign-in" type="button">Sign in with OpenRouter</button>
       <span class="muted">or paste a key</span>
@@ -37,9 +37,10 @@
 
   <section class="card" id="models-card">
     <h2>Models</h2>
-    <p class="muted">One model for each task: an OpenRouter id, or claude-code/... for Claude Code on this machine. A wrong id is refused before any call is made.</p>
+    <p class="muted">One model for each task: anthropic/... for the Anthropic API, an OpenRouter id, or claude-code/... for Claude Code on this machine. A wrong id is refused before any call is made. The group step runs only with the tree.</p>
     <div class="row">
       <label>Report built from <select id="write-mode">
+        <option value="levels" selected>the levels: a paragraph per agreement, then a section per buyer question</option>
         <option value="">the map and the dossier</option>
         <option value="tree">the tree</option>
         <option value="both">both</option>
@@ -92,7 +93,7 @@
     <h2>3. The estimate</h2>
     <p>About <strong id="estimate-dollars"></strong> for <span id="estimate-tokens"></span> tokens
       (notes on <span id="estimate-notes-model"></span>, <span id="estimate-group"><span id="estimate-group-model"></span> for the group step, </span>the report on <span id="estimate-write-model"></span>).
-      The dollars come from your OpenRouter credits; a Claude Code task costs none.</p>
+      <span id="estimate-billing"></span></p>
     <ul id="estimate-tasks" class="muted"></ul>
     <button id="confirm" type="button">Confirm and start</button>
   </section>
@@ -134,6 +135,7 @@
 </main>
 
 <script src="vendor/marked.min.js"></script>
+<script src="endnotes.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

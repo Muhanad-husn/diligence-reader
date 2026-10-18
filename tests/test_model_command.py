@@ -157,7 +157,7 @@ def test_an_unknown_claude_code_id_is_refused_without_asking_open_router_anythin
     assert run_json(tmp_path / "run")["code"] == "unknown-model"
 
 
-def test_a_run_on_open_router_with_no_key_stops_on_a_refused_key_before_any_call(tmp_path, capsys, monkeypatch):
+def test_a_run_on_open_router_with_no_key_stops_on_a_refused_key_before_any_call(tmp_path, capsys, monkeypatch, earlier_pipeline):
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     room = copy_room(tmp_path)
     code = cli.main(["run", str(room), "--out", str(tmp_path / "run"), "--yes"])
@@ -208,7 +208,7 @@ def test_the_estimate_prices_each_task_at_its_own_models_rate(tmp_path):
 
 def test_the_estimate_leaves_out_the_group_step_when_the_report_is_built_without_the_tree(tmp_path):
     room, run_dir = ingested(tmp_path)
-    found = cli.estimate(room, run_dir, True, True, chosen=settings.default_settings(claude_code=False))
+    found = cli.estimate(room, run_dir, True, True, chosen=settings.OPEN_DEFAULTS)
     assert "group" not in found.tasks
     assert found.tasks["notes"]["model"] == notes.DEFAULT_MODEL
     assert found.tasks["writer"]["model"] == write.DEFAULT_MODEL
@@ -216,7 +216,7 @@ def test_the_estimate_leaves_out_the_group_step_when_the_report_is_built_without
 
 def test_the_estimate_line_names_the_model_of_each_task_and_its_dollars(tmp_path, capsys):
     room, run_dir = ingested(tmp_path)
-    found = cli.estimate(room, run_dir, True, True, chosen=settings.default_settings(claude_code=True))
+    found = cli.estimate(room, run_dir, True, True, chosen=settings.CLAUDE_CODE_DEFAULTS)
     cli.confirm(found, yes=True)
     printed = capsys.readouterr().out
     assert printed.startswith("estimate:")
@@ -261,7 +261,7 @@ def test_all_three_tasks_on_one_open_router_model_of_the_users_choice_complete_a
     transport = OneModelTransport()
     ledger = write_ledger(tmp_path / "L.md")
     code = cli.main(
-        ["run", str(room), "--out", str(run_dir), "--yes", "--phase", "8",
+        ["run", str(room), "--out", str(run_dir), "--yes", "--phase", "8", "--write", "dossier",
          "--notes-model", OPEN, "--middle-model", OPEN, "--writer-model", OPEN],
         gateway=Gateway(api_key="k", transport=transport, rate_limit_waits=()),
         ledger=ledger,
@@ -279,7 +279,7 @@ def test_all_three_tasks_on_one_open_router_model_of_the_users_choice_complete_a
     assert report.splitlines()[0] == f"Models: notes {OPEN}, group step not run, writer {OPEN}."
 
 
-def test_sonnet_picked_through_open_router_is_sent_there_at_medium_effort(tmp_path):
+def test_sonnet_picked_through_open_router_is_sent_there_at_medium_effort(tmp_path, earlier_pipeline):
     room = copy_room(tmp_path)
     run_dir = tmp_path / "run"
     transport = OneModelTransport(OPEN_SONNET)
@@ -295,7 +295,9 @@ def test_sonnet_picked_through_open_router_is_sent_there_at_medium_effort(tmp_pa
     assert run_json(run_dir)["models"]["writer"] == OPEN_SONNET
 
 
-def test_a_default_run_writes_its_models_into_run_json_and_opens_its_report_with_them(tmp_path):
+def test_a_run_on_the_open_models_writes_its_models_into_run_json_and_opens_its_report_with_them(
+    tmp_path, earlier_pipeline
+):
     from test_phase8_command import RoomTransport, gateway_for
 
     room = copy_room(tmp_path)

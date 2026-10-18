@@ -531,23 +531,36 @@ def estimate(room: Path, docs: list[str], gateway, model: str) -> tuple[int, int
 
 
 def run(room: Path, out_dir: Path, docs: list[str], gateway, ledger, phase: int, model: str,
-        effort: str, workers: int = WORKERS) -> dict:
+        effort: str, workers: int = WORKERS, keep: bool = False) -> dict:
     """Notes every document of docs in one ledger batch and writes one JSON per document and
-    summary.json under out_dir. Raises CapExceeded before anything is sent past the cap."""
-    plans = plan_room(room, docs, gateway, model)
-    tokens_in, tokens_out, _ = totals(plans.values())
-    with ledger.batch(f"{room.name}-risknotes", phase, model, tokens_in, tokens_out) as batch:
-        out_dir.mkdir(parents=True, exist_ok=True)
+    summary.json under out_dir. Raises CapExceeded before anything is sent past the cap. With
+    keep, a document whose note is already in out_dir is read back with no call, and the summary
+    counts it with the rest; where every note is there, no batch is opened."""
+    kept: dict[str, dict] = {}
+    if keep:
+        for doc in docs:
+            path = out_dir / note_name(doc)
+            if path.is_file():
+                kept[doc] = json.loads(path.read_text(encoding="utf-8"))
+    asked = [doc for doc in docs if doc not in kept]
+    written_now: dict[str, dict] = {}
+    if asked:
+        plans = plan_room(room, asked, gateway, model)
+        tokens_in, tokens_out, _ = totals(plans.values())
+        with ledger.batch(f"{room.name}-risknotes", phase, model, tokens_in, tokens_out) as batch:
+            out_dir.mkdir(parents=True, exist_ok=True)
 
-        def one(doc: str) -> dict:
-            note = note_document(doc, read_lines(room / doc), gateway, batch, model, effort, plans[doc])
-            note.update(model=model, effort=effort)
-            (out_dir / note_name(doc)).write_text(
-                json.dumps(note, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            return note
+            def one(doc: str) -> dict:
+                note = note_document(doc, read_lines(room / doc), gateway, batch, model, effort, plans[doc])
+                note.update(model=model, effort=effort)
+                (out_dir / note_name(doc)).write_text(
+                    json.dumps(note, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                return note
 
-        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-            written = list(pool.map(one, docs))
+            with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+                written_now = dict(zip(asked, pool.map(one, asked)))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written = [kept[doc] if doc in kept else written_now[doc] for doc in docs]
     summary = {
         "model": model,
         "effort": effort,

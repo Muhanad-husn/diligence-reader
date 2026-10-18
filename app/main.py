@@ -15,8 +15,16 @@ are when it is uploaded, or the ones the upload names in its `models` field, wri
 folder as models.json and keeps them there; PUT /runs/<id>/models changes them until the run
 starts. An id no provider serves is refused with 422 and its name before anything is saved or
 sent. OpenRouter's model list, which an id outside the five models is checked against, is read
-by app.state.listing, a function a test replaces. A run whose models are all on Claude Code
-needs no OpenRouter key.
+by app.state.listing, a function a test replaces. A run whose models are all on Claude Code,
+the Anthropic API or Bedrock needs no OpenRouter key; the Anthropic key is the server's own
+ANTHROPIC_API_KEY, which the runner's command inherits.
+
+A run that writes in levels, the default, is estimated without ingest: the room is written as
+text into the run folder (rlm.levels.text_room) and priced by rlm.cli.levels_estimate, its
+prompts counted by the gateway app.state.gateway makes, a function a test replaces. A count the
+route refuses, as the Anthropic API does without a key on this server, falls back to the
+estimate the levels make without a counter. The estimate names the providers its tasks run on,
+so the page says who bills them.
 """
 
 from __future__ import annotations
@@ -40,6 +48,7 @@ from app import events
 from app.runner import CLIENT_FILE, DEAL_FILE, MODELS_FILE, Runner, runner_from_env
 from rlm import __version__, cli, models, settings
 from rlm import ingest as ingest_stage
+from rlm import levels as levels_stage
 from rlm.gateway import CLAUDE_CODE_MODELS, Gateway, Meter, register_listing
 
 # A name a run may be given: lower case letters, digits and dashes, 64 at most.
@@ -131,6 +140,7 @@ def create_app(
     app.state.runner = runner
     app.state.keys = {}
     app.state.listing = open_router_listing
+    app.state.gateway = Gateway
     keys: dict[str, str] = app.state.keys
 
     @app.exception_handler(Refused)
@@ -179,7 +189,7 @@ def create_app(
         if settings.service_mode():
             choices = list(models.DIRECT_CHOICES)
         else:
-            choices = list(settings.OPEN_CHOICES)
+            choices = [*models.ANTHROPIC_IDS, *settings.OPEN_CHOICES]
         if found:
             choices += sorted(CLAUDE_CODE_MODELS)
         return {
@@ -188,6 +198,7 @@ def create_app(
             "choices": choices,
             "claude_code": found,
             "needs_key": settings.needs_key(chosen),
+            "direct": list(models.ANTHROPIC_IDS),
         }
 
     def run_models(run_dir: Path) -> settings.Settings:
@@ -343,26 +354,13 @@ def create_app(
             state = None
         return {"state": state, "process": runner.status(run_id)}
 
-    @app.get("/runs/{run_id}/estimate")
-    async def read_estimate(run_id: str):
-        run_dir = folder(run_id)
-        room = room_of(run_dir)
-        if not cli.done("ingest", run_dir):
-            try:
-                await run_in_threadpool(ingest_stage.ingest, room, run_dir)
-            except ingest_stage.UnreadableFile as exc:
-                cli.RunState(run_dir, Meter()).write("failed", "unreadable-file")
-                raise Refused(422, "unreadable-file", str(exc)) from exc
-        chosen = run_models(run_dir)
-        await run_in_threadpool(checked, chosen)
-        found = await run_in_threadpool(
-            cli.estimate,
-            room,
-            run_dir,
-            not cli.done("notes", run_dir),
-            not cli.done("write", run_dir),
-            chosen,
-        )
+    def levels_estimate(room: Path, run_dir: Path, chosen: settings.Settings) -> cli.Estimate:
+        """The estimate of a run in levels: the room as text in the run folder, then its price."""
+        text_dir = run_dir / levels_stage.TEXT_DIR / room.name
+        docs = levels_stage.text_room(room, text_dir)
+        return cli.levels_estimate(text_dir, run_dir, docs, chosen, cli.Counted(app.state.gateway()))
+
+    def estimate_payload(found: cli.Estimate, chosen: settings.Settings) -> dict:
         return {
             "tokens": found.tokens,
             "notes_tokens": found.notes_tokens,
@@ -373,7 +371,40 @@ def create_app(
             "group_model": chosen.group if "group" in settings.used_tasks(chosen) else None,
             "write_model": chosen.writer,
             "tasks": found.tasks,
+            "providers": sorted({models.provider_of(chosen.task(task)) for task in settings.used_tasks(chosen)}),
         }
+
+    @app.get("/runs/{run_id}/estimate")
+    async def read_estimate(run_id: str):
+        run_dir = folder(run_id)
+        room = room_of(run_dir)
+        chosen = run_models(run_dir)
+        if chosen.write == settings.LEVELS:
+            await run_in_threadpool(checked, chosen)
+            try:
+                found = await run_in_threadpool(levels_estimate, room, run_dir, chosen)
+            except ingest_stage.UnreadableFile as exc:
+                state = cli.RunState(run_dir, Meter())
+                state.stages, state.stage = cli.LEVELS_STAGES, cli.LEVELS_STAGES[0]
+                state.write("failed", "unreadable-file")
+                raise Refused(422, "unreadable-file", str(exc)) from exc
+            return estimate_payload(found, chosen)
+        if not cli.done("ingest", run_dir):
+            try:
+                await run_in_threadpool(ingest_stage.ingest, room, run_dir)
+            except ingest_stage.UnreadableFile as exc:
+                cli.RunState(run_dir, Meter()).write("failed", "unreadable-file")
+                raise Refused(422, "unreadable-file", str(exc)) from exc
+        await run_in_threadpool(checked, chosen)
+        found = await run_in_threadpool(
+            cli.estimate,
+            room,
+            run_dir,
+            not cli.done("notes", run_dir),
+            not cli.done("write", run_dir),
+            chosen,
+        )
+        return estimate_payload(found, chosen)
 
     @app.post("/runs/{run_id}/confirm")
     async def confirm(run_id: str, x_openrouter_key: str | None = Header(None)):

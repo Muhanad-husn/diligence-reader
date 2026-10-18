@@ -30,6 +30,16 @@ def isolated_settings(tmp_path_factory, monkeypatch):
     gateway.LIVE_CONTEXT.clear()
 
 
+@pytest.fixture
+def earlier_pipeline():
+    """Saves the open models of the earlier pipeline, the map and the dossier, as this test's
+    settings: a test of that pipeline runs on them, as it did while they were the defaults. The
+    defaults are now the levels."""
+    from rlm import settings
+
+    settings.save_settings(settings.OPEN_DEFAULTS)
+
+
 @pytest.fixture(params=SAMPLES)
 def sample(request):
     return request.param

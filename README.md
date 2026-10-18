@@ -71,20 +71,29 @@ python -m rlm.levels <room> <run_dir> --from-notes <earlier run_dir>
 
 Tests run with `pytest -q`. Artefacts land under `runs/` and are never committed.
 
-### The web page, the command and the image
+### The command, the web page and the image
 
-The web page, the `diligence-reader run` command and the Docker image still run the 0.8.0
-pipeline (ingest, notes, map, dossier, write, verify). The levels pipeline is not in them yet.
-The 0.8.0 instructions, kept short:
+All three run the levels pipeline by default, on Haiku 5.5 with `ANTHROPIC_API_KEY`; no
+OpenRouter key is needed. The stages shown are notes, write and export. A room may hold PDF,
+XLSX, CSV, TXT, EML, MBOX and markdown files, in folders.
 
-- **Docker:** `docker run -p 8000:8000 -v <runs>:/app/runs ghcr.io/muhanad-husn/diligence-reader`, then open http://localhost:8000.
-- **pipx:** `pipx install diligence-reader`, then `diligence-reader run <room> --out <folder>`. Set `OPENROUTER_API_KEY` first.
-- **Helm:** `helm install dr oci://ghcr.io/muhanad-husn/charts/diligence-reader`, then `kubectl port-forward svc/dr-diligence-reader 8000:8000`.
+- **Command:** `diligence-reader run <room> --out <folder>`. It prints the estimate and asks
+  before the first call; `--yes` accepts it. Running the same command again resumes, and notes
+  already written are not paid again. Without `--phase` nothing is booked to `LEDGER.md`.
+- **Web page:** levels is the first and default way of writing the report under Models. Export
+  gives Word and PDF with the appendix, and an evidence CSV with one row per cited line.
+- **Image and Helm:** the image runs as the MergeSeat service, which pays only from a credit-funded route. Its
+configuration, `deploy/service.json`, marks the Anthropic API route self-paid and Bedrock's 5.5
+quotas unconfirmed, so a run in the image stops on `no-route` until one of two things happens:
+the founder's yes (`allow_self_paid: true`) or AWS raising the Bedrock quotas. On Kubernetes the key
+  reaches each Job only from a Secret named in the Helm values.
+
+The 0.8.0 pipeline stays selectable: `--write dossier` (the map and the dossier), `tree`, `both`
+or `both-tree-first`, with the models of each task set as before.
 
 ### When a run stops
 
-These codes are written by the `diligence-reader run` command (0.8.0). It exits non-zero with one
-of these codes and writes the same code to `run.json` in the run folder. Running the same command
+`diligence-reader run` exits non-zero with one of these codes and writes the same code to `run.json` in the run folder. Running the same command
 again resumes from the stage that stopped.
 
 | Code | What to do |
@@ -97,6 +106,8 @@ again resumes from the stage that stopped.
 | `empty-reply` | A model returned nothing twice for the same request. Run again; the stage is retried. |
 | `unreadable-file` | A document in the room could not be read. Remove or convert the file named in the message, then run again. |
 | `verify-failed` | The report did not pass the verifier after its one rewrite. Run again to write it once more. |
+| `cap-reached` | The run would pass its spending cap. Nothing past the cap was sent. |
+| `no-route` | The image's service has no funded route to the model. See the image note above. |
 | `declined` | The estimate was not confirmed. Run again and answer y, or pass --yes. |
 | `unexpected` | Anything else. Open an issue with the run's run.json attached; it holds no document text and no key. |
 
@@ -104,8 +115,9 @@ again resumes from the stage that stopped.
 
 - The report body runs 82 to 102 KB.
 - The opening section repeats some debt points from question 2.
-- The levels pipeline is not in the web page, the command or the image yet.
-- Bedrock: Claude 5.5 quotas are at 0 on the AWS account. The request to AWS is open (public issue #166). A one-time Bedrock check, capped at $1, waits on it.
+- A run in the Docker image stops on `no-route` until the founder's yes or the Bedrock quotas.
+- A levels report's cited documents are text copies: a citation opens on the page at its line in the text copy, not at a PDF page or a sheet cell.
+- Bedrock: Claude 5.5 quotas are at 0 on the AWS account. The request to AWS is open. A one-time Bedrock check, capped at $1, waits on it.
 
 ## History
 
