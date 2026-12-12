@@ -26,7 +26,7 @@ readme = "README.md"
 diligence-reader = "rlm.cli:main"
 
 [project.optional-dependencies]
-dev = ["pytest>=9.1.1", "python-docx", "pytest-playwright"]
+dev = ["pytest>=9.1.1", "python-docx", "pytest-playwright[base-url]"]
 
 [build-system]
 requires = ["hatchling"]
