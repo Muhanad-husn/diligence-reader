@@ -58,12 +58,12 @@ NOT_RUN = "not run"
 # The three gate samples, in the order a run takes them.
 SAMPLES = ("atlas", "northwind", "northstar-dental")
 
-# One write on sample 1, as PLAN.md section 5 sizes it: the yardstick a tier is ordered by. A
+# One write on sample 1, as archive/PLAN-2026-10-16.md section 5 sizes it: the yardstick a tier is ordered by. A
 # write is the digest and the brief in and the report out, twice where the verifier sends the
 # first reply back.
 WRITE_TOKENS = (37_000, 8_000)
 
-# The rubric score pass a reaches on a sample whose key has a rubric, PLAN.md section 10, set
+# The rubric score pass a reaches on a sample whose key has a rubric, archive/PLAN-2026-10-16.md section 10, set
 # by the founder. A sample with no rubric is gated on its recall and its verifier alone.
 RUBRIC_BAR = 85
 

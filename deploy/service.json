@@ -1,0 +1,10 @@
+{
+  "funding": {"bedrock": "credits", "anthropic": "self"},
+  "allow_self_paid": false,
+  "region": "us-east-1",
+  "bedrock_profile": "us",
+  "bedrock_quotas_confirmed": false,
+  "batch_notes": true,
+  "caps": {"global": 100.0, "default_client": 25.0, "clients": {}},
+  "meter": "/app/runs/meter.jsonl"
+}

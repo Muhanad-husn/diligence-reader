@@ -49,9 +49,11 @@ def test_every_task_module_with_a_default_model_is_checked():
 
     assert found["rlm.notes"] == notes.DEFAULT_MODEL
     assert found["rlm.write"] == write.DEFAULT_MODEL
-    # coverage's Sonnet is priced at the listed rate when it runs, so PRICES does not carry it
-    assert all(model in PRICES for module, model in found.items() if module != "rlm.coverage")
-    assert found["rlm.coverage"] not in PRICES
+    # coverage's Sonnet is priced at the listed rate when it runs, and risknotes' Haiku runs on the
+    # direct Anthropic route of the private checkout, as do room's and levels', so PRICES carries none of them and none is checked
+    unlisted = {"rlm.coverage", "rlm.levels", "rlm.risknotes", "rlm.room"}
+    assert all(model in PRICES for module, model in found.items() if module not in unlisted)
+    assert all(found[module] not in PRICES for module in unlisted)
 
 
 def test_the_list_as_priced_passes(monkeypatch, capsys):

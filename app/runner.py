@@ -26,6 +26,15 @@ DEAL_FILE = "deal.txt"
 # The file in a run folder holding the run's model settings, as the page or the saved settings gave them.
 MODELS_FILE = "models.json"
 
+# The file in a run folder holding the client a run of the private service is metered to.
+CLIENT_FILE = "client.txt"
+
+
+def client_args(run_dir: Path) -> list[str]:
+    """`--client <id>` when the run folder names a client, else nothing."""
+    path = Path(run_dir) / CLIENT_FILE
+    return ["--client", path.read_text(encoding="utf-8").strip()] if path.exists() else []
+
 
 def deal_args(run_dir: Path) -> list[str]:
     """`--deal <type>` when the run folder names a deal type, else nothing."""
@@ -68,7 +77,7 @@ class LocalRunner:
         argv = [*self.command, "run", str(room), "--out", str(run_dir), "--yes"]
         if os.environ.get("RLM_PHASE") == "8":
             argv += ["--phase", "8"]
-        return argv + models_args(run_dir) + deal_args(run_dir)
+        return argv + models_args(run_dir) + deal_args(run_dir) + client_args(run_dir)
 
     def start(self, run_id: str, room: Path, run_dir: Path, key: str) -> None:
         """Starts the command on the room with the key in the child's environment alone."""

@@ -17,6 +17,9 @@ def isolated_settings(tmp_path_factory, monkeypatch):
     the settings file is a fresh one and the claude command is reported absent, so the defaults
     every test meets are the open models of today."""
     monkeypatch.setenv("RLM_CLAUDE_CODE", "off")
+    # The private service's switch and configuration are set by the tests that run as the service.
+    monkeypatch.delenv("RLM_SERVICE", raising=False)
+    monkeypatch.delenv("RLM_SERVICE_CONFIG", raising=False)
     monkeypatch.setenv("RLM_SETTINGS", str(tmp_path_factory.mktemp("settings") / "settings.json"))
     from rlm import gateway
 
@@ -25,6 +28,16 @@ def isolated_settings(tmp_path_factory, monkeypatch):
     yield
     gateway.LIVE_PRICES.clear()
     gateway.LIVE_CONTEXT.clear()
+
+
+@pytest.fixture
+def earlier_pipeline():
+    """Saves the open models of the earlier pipeline, the map and the dossier, as this test's
+    settings: a test of that pipeline runs on them, as it did while they were the defaults. The
+    defaults are now the levels."""
+    from rlm import settings
+
+    settings.save_settings(settings.OPEN_DEFAULTS)
 
 
 @pytest.fixture(params=SAMPLES)

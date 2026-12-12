@@ -42,7 +42,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = "atlas"
 SOURCE_SECTIONS = ROOT / "runs" / SOURCE / "sections.jsonl"
 
-# The phase this slice books its calls to, and the cap PLAN.md section 4 gives it.
+# The phase this slice books its calls to, and the cap archive/PLAN-2026-10-16.md section 4 gives it.
 PHASE = 6
 PHASE_CAP = 15.0
 
@@ -507,7 +507,7 @@ def test_write_phase_defaults_to_its_own_constant():
 
 
 def test_the_phase_6_cap_is_fifteen_dollars():
-    """PLAN.md section 4 gives phase 6 a $15 cap, and the gateway is what enforces it."""
+    """archive/PLAN-2026-10-16.md section 4 gives phase 6 a $15 cap, and the gateway is what enforces it."""
     assert PHASE_CAPS[PHASE] == PHASE_CAP
 
 

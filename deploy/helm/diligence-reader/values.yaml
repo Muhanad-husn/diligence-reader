@@ -18,6 +18,13 @@ runs:
   accessMode: ReadWriteOnce
   size: 10Gi
 
+# The Anthropic API key, read from a Kubernetes Secret the cluster already holds, never written
+# here: secretName names the secret and secretKey its key. The API and every run Job read
+# ANTHROPIC_API_KEY from it. Left empty, no Anthropic key is given.
+anthropicKey:
+  secretName: ""
+  secretKey: ANTHROPIC_API_KEY
+
 # Extra environment for the API, name to value. RLM_PHASE=8 books this build's own gate runs.
 extraEnv: {}
 
