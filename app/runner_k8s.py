@@ -297,7 +297,10 @@ def fetch_key(api_url: str, token: str, client: httpx.Client | None = None) -> s
     client = client if client is not None else httpx.Client(timeout=30)
     try:
         response = client.post(f"{api_url.rstrip('/')}/runner/key", json={"token": token})
-        response.raise_for_status()
+        # Checked by code, not raise_for_status: the test client is built on httpx2, whose
+        # error class main would not catch.
+        if response.status_code >= 400:
+            raise ValueError(response.status_code)
         return response.json()["key"]
     finally:
         if own:
@@ -326,7 +329,9 @@ def main(
         try:
             key = fetch_key(args.api, token, client)
         except (httpx.HTTPError, KeyError, ValueError) as exc:
-            status = getattr(getattr(exc, "response", None), "status_code", "")
+            status = getattr(getattr(exc, "response", None), "status_code", "") or (
+                exc.args[0] if isinstance(exc, ValueError) and exc.args else ""
+            )
             print(f"error: the API did not hand the run's key over: {type(exc).__name__} {status}".rstrip())
             return 2
         command = ["run", args.room, "--out", str(run_dir), "--yes"]
