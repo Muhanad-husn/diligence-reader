@@ -17,6 +17,10 @@ from rlm.key import room_documents
 from test_phase8_command import RoomTransport, copy_room, reply, write_ledger
 from test_pick import small_room
 
+# This module tests the earlier pipeline, the map and the dossier, which the levels replaced as
+# the default; every test here runs on the open models saved as its settings.
+pytestmark = pytest.mark.usefixtures("earlier_pipeline")
+
 LOAN = "The borrower shall repay $5,000,000 on a change of control."
 LEASE = "Rent is $10 per month."
 BONUS = "The officer is paid a bonus of $200,000 on a change of control."

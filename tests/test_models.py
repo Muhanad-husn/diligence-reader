@@ -20,7 +20,7 @@ OPEN_SONNET = "anthropic/claude-sonnet-5.5"
 
 
 def test_the_open_defaults_are_the_stage_defaults_of_today():
-    found = settings.default_settings(claude_code=False)
+    found = settings.OPEN_DEFAULTS
     assert (found.notes, found.group, found.writer) == (
         notes.DEFAULT_MODEL,
         tree.DEFAULT_MODEL,
@@ -29,10 +29,12 @@ def test_the_open_defaults_are_the_stage_defaults_of_today():
     assert found.write is None
 
 
-def test_with_claude_code_on_the_machine_every_task_defaults_to_claude():
-    """The notes on Haiku 5.5, the group step and the writer on Sonnet 5.5; a run on the
-    defaults then needs no OpenRouter key."""
-    found = settings.default_settings(claude_code=True)
+def test_the_claude_code_preset_puts_every_task_on_claude():
+    """The notes on Haiku 5.5, the group step and the writer on Sonnet 5.5; a run on the preset
+    then needs no OpenRouter key. It is no longer the default with Claude Code on the machine:
+    the levels are."""
+    assert settings.default_settings(claude_code=True) == settings.LEVELS_DEFAULTS
+    found = settings.CLAUDE_CODE_DEFAULTS
     assert found.notes == CODE_HAIKU
     assert (found.group, found.writer) == (CODE_SONNET, CODE_SONNET)
     assert found.write == "both-tree-first"
@@ -71,7 +73,7 @@ def test_a_saved_file_with_some_fields_keeps_the_defaults_for_the_rest(tmp_path)
     path.write_text(json.dumps({"writer": "z-ai/glm-5.3-flash"}), encoding="utf-8")
     found = settings.load_settings(path)
     assert found.writer == "z-ai/glm-5.3-flash"
-    assert found.notes == notes.DEFAULT_MODEL
+    assert found.notes == settings.LEVELS_DEFAULTS.notes
 
 
 def test_a_file_that_is_not_settings_reads_as_none(tmp_path):
@@ -146,7 +148,8 @@ def test_a_field_that_cannot_run_is_refused(field, value):
 
 
 def test_the_key_a_run_needs_follows_the_tasks_it_makes_calls_for():
-    assert settings.needs_key(settings.default_settings(False)) is True
+    assert settings.needs_key(settings.OPEN_DEFAULTS) is True
+    assert settings.needs_key(settings.default_settings(False)) is False
     on_code = settings.from_dict(
         {"notes": CODE_SONNET, "writer": CODE_SONNET, "group": "z-ai/glm-5.3-flash", "write": None},
         settings.default_settings(False),
@@ -159,10 +162,10 @@ def test_the_key_a_run_needs_follows_the_tasks_it_makes_calls_for():
 
 
 def test_the_report_opens_with_the_model_of_each_task():
-    assert settings.models_line(settings.default_settings(True)) == (
+    assert settings.models_line(settings.CLAUDE_CODE_DEFAULTS) == (
         f"Models: notes {CODE_HAIKU}, group step {CODE_SONNET}, writer {CODE_SONNET}."
     )
-    assert settings.models_line(settings.default_settings(False)) == (
+    assert settings.models_line(settings.OPEN_DEFAULTS) == (
         "Models: notes z-ai/glm-5.3-flash, group step not run, writer z-ai/glm-5.3."
     )
 

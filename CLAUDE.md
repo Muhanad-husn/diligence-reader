@@ -3,12 +3,14 @@
 Read `RULES.md` first, then `PLAN.md`. Both are short and both are binding. This file says how a
 session works here; it does not repeat them.
 
+Superseded plans, reports and rules are in `archive/`; they are kept as written and not maintained.
+
 **What this is.** A rebuild, from scratch, of a tool that does what a recursive language model
 did on a 100-document diligence data room: reproducible in the middle, cheap, and runnable on
 other document sets. The method, the phases, the samples and the money are in `PLAN.md`.
 
-**Who decides.** Muhanad. He merges. He sets the phase 5 bar and the answer to every open
-decision in `PLAN.md` section 10. He does not want options lists; he wants one recommendation
+**Who decides.** Muhanad. He merges. He sets every bar and the answer to every open
+decision in `PLAN.md`. He does not want options lists; he wants one recommendation
 with the number behind it. He does not want reminders about what is uncommitted.
 
 **How work moves.** One phase at a time, in the order `PLAN.md` gives. A phase is a GitHub
@@ -30,8 +32,8 @@ request, and the founder merges or not.
 
 **The aeo plugin: two lanes and one gate, nothing else.**
 - `/aeo:sprint-plan`, typed by the founder once per phase, when the previous phase's closing
-  issue is done. It slices the phase into issues under `plans/phase-N/` and files them on the
-  founder's approval. A slice is a vertical piece that leaves a checkable artefact against the
+  issue is done. It slices the phase into issues under `plans/phase-N/` and files them on the founder's
+  approval (phases 0 to 8 are in `archive/plans/`). A slice is a vertical piece that leaves a checkable artefact against the
   key, never a function or a library; the last slice of every phase is the closing issue below.
 - `/aeo:status`, for the readout at any time.
 - `block-merge`, the gate that keeps merging with the founder.
@@ -40,12 +42,12 @@ request, and the founder merges or not.
   `safe-pr`, `safe-cleanup`, `worker-dispatch`, `monitor-design`, and the builder, reviewer
   and verifier agents of the plugin. Building is done by plain dispatched agents under the
   rules below; the session opens the pull request with a short body: what the artefact is,
-  the three numbers, the tests that passed on the three samples.
+  the three numbers, the rooms and tests that passed.
 
-**Tracking.** Milestones `Phase 0` to `Phase 7` on GitHub, one issue per slice, labels
+**Tracking.** Milestones `Phase 0` to `Phase 9` on GitHub, one issue per slice, labels
 `phase-N`. Every phase ends with a closing issue named `Phase N gate` whose pull request runs
-the phase's tests on all three samples and writes the three numbers into `PLAN.md`'s status
-table. No issue of phase N+1 is filed until that issue is closed. A new session starts by
+the gate in `RULES.md` (unseen real rooms against the bar, pytest on the three samples) and
+writes its numbers into `PLAN.md`'s status table. No issue of phase N+1 is filed until that issue is closed. A new session starts by
 reading `RULES.md`, `PLAN.md`'s status table, and the one issue it is for; the session-start
 hook lists the open issues and pull requests.
 

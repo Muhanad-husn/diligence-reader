@@ -46,6 +46,10 @@ LATER_THAN_INGEST = (
     "evidence.csv",
 )
 
+# This module tests the earlier pipeline, the map and the dossier, which the levels replaced as
+# the default; every test here runs on the open models saved as its settings.
+pytestmark = pytest.mark.usefixtures("earlier_pipeline")
+
 FAKE_REPORT = """## Executive summary
 
 The room holds one matter [cim.md | cim.md#l1].
@@ -181,7 +185,7 @@ def run(room: Path, run_dir: Path, transport, *extra, ledger=None) -> int:
 
 
 def test_version_is_read_from_the_package_metadata():
-    assert rlm.__version__ == "0.8.0"
+    assert rlm.__version__ == "0.9.0"
 
 
 def test_the_version_reads_from_a_source_checkout_with_nothing_installed():
@@ -200,14 +204,14 @@ def test_the_version_reads_from_a_source_checkout_with_nothing_installed():
         [sys.executable, "-c", probe], env=env, capture_output=True, text=True, timeout=60
     )
     assert done.returncode == 0, done.stderr
-    assert done.stdout.strip() == "0.8.0"
+    assert done.stdout.strip() == "0.9.0"
 
 
 def test_version_flag_prints_the_version(capsys):
     with pytest.raises(SystemExit) as raised:
         cli.main(["--version"])
     assert raised.value.code == 0
-    assert "0.8.0" in capsys.readouterr().out
+    assert "0.9.0" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------- error codes

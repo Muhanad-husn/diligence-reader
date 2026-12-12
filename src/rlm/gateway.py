@@ -1,10 +1,13 @@
 """The one module that calls a model, and the ledger that pays for the call.
 
-Every model call in this repository goes through Gateway.complete. A claude-code/ id goes to
-headless Claude Code, and any other id to OpenRouter, where complete posts one chat completion
-with temperature 0, a fixed seed, JSON output mode, the reasoning object REASONING gives its
-model, and the providers of IGNORED_PROVIDERS left out of the routing. Nothing else opens a
-socket.
+Every model call in this repository goes through Gateway.complete. An id names its provider by
+its prefix (rlm.models): claude-code/ goes to headless Claude Code, anthropic/ to the Anthropic
+API and bedrock/ to AWS Bedrock, both through rlm.providers, and any other id to OpenRouter,
+where complete posts one chat completion with temperature 0, a fixed seed, JSON output mode, the
+reasoning object REASONING gives its model, and the providers of IGNORED_PROVIDERS left out of
+the routing. Nothing else opens a socket. The two direct providers report what each call cost,
+cache reads and the batch discount included, on the Completion they return, and the ledger
+books that.
 
 An empty content is not a reply, and neither is a reply the model was cut off in the middle of.
 The failure the ignore list is for reaches the routing from any provider that is not yet on it:
@@ -61,6 +64,8 @@ from pathlib import Path
 from types import TracebackType
 
 import httpx
+
+from rlm import models
 
 # Per million tokens, prompt then completion: the estimate printed before a batch and the cap
 # check, never what a row of LEDGER.md books, which is the cost the gateway reports for the call.
@@ -196,15 +201,16 @@ CUT_OFF = "length"
 # same answer.
 MAX_DRAWS = 2
 
-# The total ceiling and the per phase caps, from PLAN.md section 6. Phase 5 carries $1 borrowed
+# The total ceiling and the per phase caps, from archive/PLAN-2026-10-16.md section 6. Phase 5 carries $1 borrowed
 # from the reserve on 2026-09-09 to rewrite the three gate samples' reports, whose artefacts were
 # lost with PR #119's worktree; the reason is written at the head of LEDGER.md. Phase 8 carries
 # $3 from the reserve on 2026-10-04 and $6 more on 2026-10-05 for #160, whose two rankers are
 # tried on two sealed rooms; that reason is written there too. Phase 9 is the sealed room of
-# #170, $10.50 from the reserve, so that run is capped apart from phase 8's nearly spent cap.
+# #170, $10.50 from the reserve, so that run is capped apart from phase 8's nearly spent cap;
+# the founder added $2 on 2026-10-17 for the unseen rooms of private #5, and $2 more the same day.
 TOTAL_CEILING = 50.0
 PHASE_CAPS: dict[int, float] = {
-    0: 0.0, 1: 0.0, 2: 8.0, 3: 0.0, 4: 0.0, 5: 9.0, 6: 15.0, 7: 4.0, 8: 11.5, 9: 10.5
+    0: 0.0, 1: 0.0, 2: 8.0, 3: 0.0, 4: 0.0, 5: 9.0, 6: 15.0, 7: 4.0, 8: 11.5, 9: 14.5
 }
 
 BASE_URL = "https://openrouter.ai/api/v1"
@@ -224,12 +230,16 @@ TRANSPORT_RETRY_WAIT = 3.0
 STOPPING_STATUSES = frozenset({401, 402, 403, 429})
 
 _LEDGER_ROW = re.compile(
-    r"^\|\s*(.*?)\s*\|\s*(.*?)\s*\|\s*(.*?)\s*\|\s*(.*?)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*([\d.]+)\s*\|\s*([\d.]+)\s*\|$"
+    r"^\|\s*(.*?)\s*\|\s*(.*?)\s*\|\s*(.*?)\s*\|\s*(.*?)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*([\d.]+)\s*\|\s*([\d.]+)\s*\|(?:\s*(\d+)\s*\|\s*(\d+)\s*\|)?$"
 )
 
 
 class CapExceeded(Exception):
-    """Raised before a request when its estimate would pass a phase cap or the total ceiling."""
+    """Raised before a request when its estimate would pass a phase cap or the total ceiling,
+    or, in the service, a client's cap or the global cap. Every later call would be refused the
+    same way, so it stops the pass."""
+
+    stops_every_call = True
 
 
 class NoReply(Exception):
@@ -249,9 +259,11 @@ class NoReply(Exception):
         seconds: float = 0.0,
         cut_off: bool = False,
         cost: float | None = None,
+        draws: int = 0,
     ):
         super().__init__(message)
         self.cost = cost
+        self.draws = draws
         self.tokens_in = tokens_in
         self.tokens_out = tokens_out
         self.seconds = seconds
@@ -268,10 +280,27 @@ class Completion:
     seconds: float
     model: str
     cost: float | None = None
+    cache_read: int = 0
+    cache_write: int = 0
+    draws: int = 1
+
+
+class ProviderError(Exception):
+    """A failure of the Anthropic API or Bedrock that carries an HTTP status. status is what the
+    provider answered, 402 where the account has no credit left."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
 
 
 def stops_every_call(exc: BaseException) -> bool:
-    """Says whether an exception is a gateway status that refuses every call, not one request."""
+    """Says whether an exception refuses every call, not one request: a gateway status that
+    does, or an exception that says so of itself, as a cap reached or no route does."""
+    if getattr(exc, "stops_every_call", False) is True:
+        return True
+    if isinstance(exc, ProviderError):
+        return exc.status in STOPPING_STATUSES
     return (
         isinstance(exc, httpx.HTTPStatusError)
         and exc.response.status_code in STOPPING_STATUSES
@@ -315,11 +344,21 @@ def register_listing(listing: dict[str, tuple[float, float]], contexts: dict[str
     LIVE_CONTEXT.update(contexts or {})
 
 
-def price(model: str, tokens_in: int, tokens_out: int) -> float:
-    """Prices a call at the PRICES rate, else at the listed rate of an OpenRouter model, and a
-    Claude Code model at zero. Raises KeyError for a model in none."""
+def price(
+    model: str,
+    tokens_in: int,
+    tokens_out: int,
+    batch: bool = False,
+    profile: str = models.DEFAULT_PROFILE,
+) -> float:
+    """Prices a call at its rate: the PRICES rate or the listed rate of an OpenRouter model, the
+    plain input and output rate of a direct model with the batch discount and the Bedrock
+    profile's premium where they apply, a Claude Code model at zero. Raises KeyError for a model
+    in none."""
     if model in CLAUDE_CODE_MODELS:
         return 0.0
+    if models.known_direct(model):
+        return models.estimate(model, tokens_in, tokens_out, batch=batch, profile=profile)
     rate_in, rate_out = PRICES[model] if model in PRICES else LIVE_PRICES[model]
     return tokens_in * rate_in / 1_000_000 + tokens_out * rate_out / 1_000_000
 
@@ -340,7 +379,9 @@ def call_dollars(completion: Completion) -> float:
 
 def priced(model: str) -> bool:
     """Says whether price knows a model."""
-    return model in PRICES or model in CLAUDE_CODE_MODELS or model in LIVE_PRICES
+    return (
+        model in PRICES or model in CLAUDE_CODE_MODELS or model in LIVE_PRICES or models.known_direct(model)
+    )
 
 
 def api_price(model: str, tokens_in: int, tokens_out: int) -> float:
@@ -450,8 +491,11 @@ class ClaudeCode:
             parts.append(f"{who}\n\n{message['content']}")
         return "\n\n".join(parts)
 
-    def complete(self, model: str, messages: list[dict], max_tokens: int, json: bool = True) -> Completion:
-        """One call, its reply text and its usage. Raises WrongModel when the reply names
+    def complete(
+        self, model: str, messages: list[dict], max_tokens: int, json: bool = True, effort: str | None = None
+    ) -> Completion:
+        """One call, its reply text and its usage. effort, when given, is asked for in place of
+        the model's CLAUDE_EFFORT. Raises WrongModel when the reply names
         another model, ClaudeCodeError when the command fails, NoReply when it returns no text
         or a reply continued past its cap, of which only the last part comes back. The NoReply
         of a reply past its cap says it was cut off, as a length finish reason does on
@@ -461,7 +505,7 @@ class ClaudeCode:
             "claude", "-p",
             "--output-format", "json",
             "--model", CLAUDE_CODE_MODELS[model],
-            "--effort", CLAUDE_EFFORT[model],
+            "--effort", effort or CLAUDE_EFFORT[model],
             "--tools", "",
             "--strict-mcp-config",
             "--disable-slash-commands",
@@ -516,6 +560,12 @@ class ClaudeCode:
         return Completion(text=text, tokens_in=tokens_in, tokens_out=tokens_out, seconds=seconds, model=model)
 
 
+def reask_option(model: str) -> dict:
+    """The keyword a caller passes to Gateway.complete to say its conversation may be asked
+    again: {"reask": True} for an anthropic/ or bedrock/ id, which cache it, else nothing."""
+    return {"reask": True} if models.provider_of(model) in (models.ANTHROPIC, models.BEDROCK) else {}
+
+
 def known_prices(model: str) -> list[tuple[float, float]]:
     """Every rate the repository has priced a model at, the current one first.
 
@@ -531,11 +581,13 @@ def known_prices(model: str) -> list[tuple[float, float]]:
 
 
 class Gateway:
-    """Sends model calls to OpenRouter or to headless Claude Code. The transport and the Claude
-    Code runner are injectable so a test can fake each.
+    """Sends model calls to their providers. The transport, the Claude Code runner and the two
+    direct providers are injectable so a test can fake each.
 
     The OpenRouter key is api_key, else OPENROUTER_API_KEY, and may be empty: a run that names
-    no OpenRouter model needs none.
+    no OpenRouter model needs none. The Anthropic key is anthropic_key, else ANTHROPIC_API_KEY.
+    Bedrock takes the Bedrock API key or the standard AWS credential chain and calls in region
+    through the inference profile profile.
     """
 
     def __init__(
@@ -545,13 +597,37 @@ class Gateway:
         base_url: str = BASE_URL,
         rate_limit_waits: tuple[float, ...] = RATE_LIMIT_WAITS,
         claude_code: "ClaudeCode | None" = None,
+        anthropic=None,
+        bedrock=None,
+        anthropic_key: str | None = None,
+        region: str = models.DEFAULT_REGION,
+        profile: str = models.DEFAULT_PROFILE,
     ):
         self.claude_code = claude_code or ClaudeCode()
+        self.profile = models.check_profile(profile)
         self.api_key = api_key if api_key is not None else os.environ.get("OPENROUTER_API_KEY", "")
         self.base_url = base_url.rstrip("/")
         self.rate_limit_waits = tuple(rate_limit_waits)
+        self.region = region
         self.context_lengths: dict[str, int] = {}
+        self._anthropic = anthropic
+        self._bedrock = bedrock
+        self._anthropic_key = anthropic_key
+        self._providers = threading.Lock()
         self._client = httpx.Client(transport=transport, timeout=TIMEOUT_SECONDS)
+
+    def _provider(self, model: str):
+        """The direct provider of a model, built on first use."""
+        from rlm import providers
+
+        with self._providers:
+            if models.provider_of(model) == models.ANTHROPIC:
+                if self._anthropic is None:
+                    self._anthropic = providers.AnthropicProvider(api_key=self._anthropic_key)
+                return self._anthropic
+            if self._bedrock is None:
+                self._bedrock = providers.BedrockProvider(region=self.region, profile=self.profile)
+            return self._bedrock
 
     def models(self) -> dict[str, tuple[float, float]]:
         """Reads the gateway's model list into one rate per model, per million tokens.
@@ -610,10 +686,31 @@ class Gateway:
         response.raise_for_status()
         return response.json(), time.monotonic() - started
 
+    def count_tokens(self, model: str, system: str, messages: list[dict]) -> int | None:
+        """The tokens of a prompt, counted free before any paid call: the Anthropic Messages
+        count_tokens endpoint for an anthropic/ id. None for a route with no counter
+        (OpenRouter, claude-code/, and bedrock/, whose count endpoint takes another shape), so
+        a caller falls back to its own estimate."""
+        if models.provider_of(model) != models.ANTHROPIC or model.startswith(CLAUDE_CODE_PREFIX):
+            return None
+        return self._provider(model).count_tokens(model, system, messages)
+
     def complete(
-        self, model: str, messages: list[dict], max_tokens: int, json: bool = True
+        self,
+        model: str,
+        messages: list[dict],
+        max_tokens: int,
+        json: bool = True,
+        batch: bool = False,
+        reask: bool = False,
+        effort: str | None = None,
+        redraw: bool = True,
     ) -> Completion:
         """Sends one chat completion and returns its text with the reported usage.
+
+        effort, when given, is the effort this call thinks at in place of its model's default:
+        Claude Code's --effort, a direct route's output_config effort, OpenRouter's reasoning
+        effort. None keeps the model's default.
 
         The body asks for a JSON object unless json is false, which is how a call that wants
         prose back is made. An answer carrying no content, and an answer cut off by the
@@ -621,19 +718,38 @@ class Gateway:
         NoReply. The completion carries the tokens of every draw it took. Raises
         httpx.HTTPStatusError when the gateway answers outside the 2xx range. A claude-code/ id
         goes to headless Claude Code instead, through ClaudeCode.complete, and one that
-        CLAUDE_CODE_MODELS does not hold raises KeyError before anything is sent.
+        CLAUDE_CODE_MODELS does not hold raises KeyError before anything is sent. An anthropic/ or
+        bedrock/ id goes to its direct provider, which raises ProviderError on a status; a
+        bedrock/ id no table holds raises KeyError before anything is sent. batch sends an
+        anthropic/ call through the Message Batches API and raises ValueError for any other model.
+        reask says the same conversation may be asked again: a direct provider then caches the
+        first user message, so the second ask reads it. Other routes ignore it.
+        redraw false says a reply with no text, or cut off by max_tokens, is not drawn again: it
+        is one draw and raises NoReply at once. The completion and the NoReply carry draws, the
+        number of requests paid for.
         """
+        provider = models.provider_of(model)
+        if batch and provider != models.ANTHROPIC:
+            raise ValueError(f"batch applies to anthropic/ models only, not {model}")
         if model.startswith(CLAUDE_CODE_PREFIX):
             if model not in CLAUDE_CODE_MODELS:
                 raise KeyError(model)
-            return self.claude_code.complete(model, messages, max_tokens, json=json)
+            if effort is None:
+                return self.claude_code.complete(model, messages, max_tokens, json=json)
+            return self.claude_code.complete(model, messages, max_tokens, json=json, effort=effort)
+        if provider in (models.ANTHROPIC, models.BEDROCK):
+            if provider == models.BEDROCK and model not in models.BEDROCK_IDS:
+                raise KeyError(model)
+            return self._complete_direct(model, messages, max_tokens, batch, reask, effort, redraw)
+        if not self.api_key:
+            raise ProviderError(401, "OPENROUTER_API_KEY is not set")
         body = {
             "model": model,
             "messages": messages,
             "temperature": 0,
             "seed": 0,
             "max_tokens": max_tokens,
-            "reasoning": REASONING.get(model, {"enabled": False}),
+            "reasoning": {"effort": effort} if effort else REASONING.get(model, {"enabled": False}),
             "provider": {"ignore": list(IGNORED_PROVIDERS)},
             "usage": {"include": True},
         }
@@ -645,7 +761,7 @@ class Gateway:
         refused: list[str] = []
         costs: list[float | None] = []
         all_cut_off = True
-        for _ in range(MAX_DRAWS):
+        for _ in range(MAX_DRAWS if redraw else 1):
             data, took = self._send(body)
             seconds += took
             usage = data.get("usage") or {}
@@ -664,6 +780,7 @@ class Gateway:
                     seconds=seconds,
                     model=model,
                     cost=reported_cost(costs),
+                    draws=len(costs),
                 )
             all_cut_off = all_cut_off and finish_reason == CUT_OFF
             # OpenRouter names the provider that served the call at the top of the body, so
@@ -678,6 +795,47 @@ class Gateway:
             seconds=seconds,
             cut_off=all_cut_off,
             cost=reported_cost(costs),
+            draws=len(costs),
+        )
+
+    def _complete_direct(
+        self, model: str, messages: list[dict], max_tokens: int, batch: bool, reask: bool = False,
+        effort: str | None = None, redraw: bool = True,
+    ) -> Completion:
+        """Draws from the Anthropic API or Bedrock, twice at most, as OpenRouter's draws are:
+        a draw with no text or cut off by the cap is drawn again, and two of them raise NoReply.
+        Every draw's tokens and dollars go onto what is returned or raised."""
+        provider = self._provider(model)
+        draws = []
+        refused: list[str] = []
+        all_cut_off = True
+        for _ in range(MAX_DRAWS if redraw else 1):
+            draw = provider.draw(model, messages, max_tokens, batch=batch, reask=reask, effort=effort)
+            draws.append(draw)
+            if draw.text and draw.stop != CUT_OFF:
+                break
+            all_cut_off = all_cut_off and draw.stop == CUT_OFF
+            refused.append(refused_draw(provider.name, draw.stop, draw.tokens_out, len(draw.text)))
+        else:
+            raise NoReply(
+                f"{model} returned no reply on {len(refused)} draws: " + ", then ".join(refused),
+                tokens_in=sum(d.fresh + d.cache_read + d.cache_write for d in draws),
+                tokens_out=sum(d.tokens_out for d in draws),
+                seconds=sum(d.seconds for d in draws),
+                cut_off=all_cut_off,
+                cost=sum(d.cost for d in draws),
+                draws=len(draws),
+            )
+        return Completion(
+            text=draws[-1].text,
+            tokens_in=sum(d.fresh + d.cache_read + d.cache_write for d in draws),
+            tokens_out=sum(d.tokens_out for d in draws),
+            seconds=sum(d.seconds for d in draws),
+            model=model,
+            cost=sum(d.cost for d in draws),
+            cache_read=sum(d.cache_read for d in draws),
+            cache_write=sum(d.cache_write for d in draws),
+            draws=len(draws),
         )
 
 
@@ -707,6 +865,8 @@ class Batch:
         self.estimated_out = tokens_out
         self.tokens_in = 0
         self.tokens_out = 0
+        self.cache_read = 0
+        self.cache_write = 0
         self.dollars = 0.0
         self._lock = threading.Lock()
         self._held: tuple[int, float] | None = None
@@ -716,6 +876,8 @@ class Batch:
         with self._lock:
             self.tokens_in += completion.tokens_in
             self.tokens_out += completion.tokens_out
+            self.cache_read += completion.cache_read
+            self.cache_write += completion.cache_write
             self.dollars += call_dollars(completion)
         return completion
 
@@ -766,7 +928,14 @@ class Batch:
                 self._held = None
             if exc_type is None or paid_for_nothing:
                 self._ledger.append(
-                    self.sample, self.phase, self.model, self.tokens_in, self.tokens_out, dollars=self.dollars
+                    self.sample,
+                    self.phase,
+                    self.model,
+                    self.tokens_in,
+                    self.tokens_out,
+                    dollars=self.dollars,
+                    cache_read=self.cache_read,
+                    cache_write=self.cache_write,
                 )
         return False
 
@@ -798,7 +967,9 @@ class Ledger:
             match = _LEDGER_ROW.match(line)
             if not match or match.group(1) == "date" or match.group(1).startswith("-"):
                 continue
-            date, sample, phase, model, tokens_in, tokens_out, dollars, balance = match.groups()
+            date, sample, phase, model, tokens_in, tokens_out, dollars, balance, cache_read, cache_write = (
+                match.groups()
+            )
             found.append(
                 {
                     "date": date,
@@ -809,6 +980,8 @@ class Ledger:
                     "tokens_out": int(tokens_out),
                     "dollars": float(dollars),
                     "balance": float(balance),
+                    "cache_read": int(cache_read or 0),
+                    "cache_write": int(cache_write or 0),
                 }
             )
         return found
@@ -843,16 +1016,34 @@ class Ledger:
         return Batch(self, sample, phase, model, tokens_in, tokens_out, cap)
 
     def append(
-        self, sample: str, phase: int, model: str, tokens_in: int, tokens_out: int, dollars: float | None = None
+        self,
+        sample: str,
+        phase: int,
+        model: str,
+        tokens_in: int,
+        tokens_out: int,
+        dollars: float | None = None,
+        cache_read: int = 0,
+        cache_write: int = 0,
     ) -> None:
         """Appends one row with the reported tokens, the dollars and the new balance. Without
-        dollars the row is priced at the PRICES rate. One row is written at a time across the
-        process."""
+        dollars the row is priced at the PRICES rate. A row of calls that read or wrote the cache
+        adds two columns after the balance, the cache read and cache write tokens, both already
+        counted in tokens in; a row without cache has neither. One row is written at a time
+        across the process."""
         with LEDGER_LOCK:
-            self._append(sample, phase, model, tokens_in, tokens_out, dollars)
+            self._append(sample, phase, model, tokens_in, tokens_out, dollars, cache_read, cache_write)
 
     def _append(
-        self, sample: str, phase: int, model: str, tokens_in: int, tokens_out: int, dollars: float | None
+        self,
+        sample: str,
+        phase: int,
+        model: str,
+        tokens_in: int,
+        tokens_out: int,
+        dollars: float | None,
+        cache_read: int = 0,
+        cache_write: int = 0,
     ) -> None:
         if dollars is None:
             dollars = price(model, tokens_in, tokens_out)
@@ -861,7 +1052,9 @@ class Ledger:
         date = datetime.date.today().isoformat()
         row = (
             f"| {date} | {sample} | {phase} | {model} | {tokens_in} | {tokens_out} | "
-            f"{dollars:.4f} | {balance:.4f} |\n"
+            f"{dollars:.4f} | {balance:.4f} |"
+            + (f" {cache_read} | {cache_write} |" if cache_read or cache_write else "")
+            + "\n"
         )
         text = self.path.read_text(encoding="utf-8")
         if text and not text.endswith("\n"):
@@ -892,15 +1085,17 @@ class MeteredBatch:
         self.estimated_out = tokens_out
         self.tokens_in = 0
         self.tokens_out = 0
+        self.dollars = 0.0
         self._lock = threading.Lock()
 
     def record(self, completion: Completion) -> Completion:
-        """Adds one completion's reported tokens to the batch and the meter and returns it."""
+        """Adds one completion's reported tokens and its cost to the batch and the meter and returns it."""
         if self._inner is not None:
             self._inner.record(completion)
         with self._lock:
             self.tokens_in += completion.tokens_in
             self.tokens_out += completion.tokens_out
+            self.dollars += call_dollars(completion)
         self._meter.add(self.model, completion.tokens_in, completion.tokens_out, completion.cost)
         return completion
 

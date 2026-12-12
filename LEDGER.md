@@ -31,8 +31,8 @@ the limit as the credits left on OpenRouter, with no top-up: $5.49 when this was
 mri's notes cost $1.99 at OpenRouter's own prices. The reserve stands at $2.50 of $15. Added by
 hand.
 
-| date | sample | phase | model | tokens in | tokens out | dollars | balance |
-|---|---|---|---|---|---|---|---|
+| date | sample | phase | model | tokens in | tokens out | dollars | balance | cache read | cache write |
+|---|---|---|---|---|---|---|---|---|---|
 | 2026-09-05 | | | | 0 | 0 | 0.0000 | 50.0000 |
 | 2026-09-06 | atlas | 2 | deepseek/deepseek-v4-flash-0731 | 1631 | 5242 | 0.0010 | 49.9990 |
 | 2026-09-06 | atlas | 2 | deepseek/deepseek-v4-flash-0731 (crashed pass, added by hand from the 35 notes written) | 78164 | 217128 | 0.0442 | 49.9548 |
@@ -459,7 +459,55 @@ Rows below this line book the cost the gateway reported for the call (#160), not
 | 2026-10-15 | room-coverage | 8 | claude-code/claude-sonnet-5-5 | 24816 | 16401 | 0.0000 | 19.1001 |
 | 2026-10-15 | room | 5 | claude-code/claude-sonnet-5-5 | 935800 | 110446 | 0.0000 | 19.1001 |
 | 2026-10-15 | room-coverage | 8 | claude-code/claude-sonnet-5-5 | 34712 | 22063 | 0.0000 | 19.1001 |
-| 2026-10-15 | room | 9 | anthropic/claude-haiku-5-5 | 5399021 | 2985357 | 1.8153 | 17.2848 |
-| 2026-10-15 | room | 9 | anthropic/claude-sonnet-5-5 | 722683 | 38115 | 1.8209 | 15.4639 |
-| 2026-10-15 | room | 9 | anthropic/claude-sonnet-5-5 | 130149 | 9602 | 0.2694 | 15.1945 |
+| 2026-10-15 | room | 9 | anthropic/claude-haiku-5-5 | 5399021 | 2985357 | 1.8153 | 17.2848 | 1850476 | 1294812 |
+| 2026-10-15 | room | 9 | anthropic/claude-sonnet-5-5 | 722683 | 38115 | 1.8209 | 15.4639 | 8636 | 21590 |
+| 2026-10-15 | room | 9 | anthropic/claude-sonnet-5-5 | 130149 | 9602 | 0.2694 | 15.1945 | 62097 | 62097 |
 | 2026-10-15 | room-coverage | 8 | anthropic/claude-sonnet-5-5 | 97290 | 64000 | 0.8346 | 14.3599 |
+| 2026-10-15 | room-risknotes | 9 | anthropic/claude-haiku-5-5 | 489733 | 150915 | 0.2077 | 14.1522 |
+| 2026-10-16 | room-risknotes | 9 | anthropic/claude-haiku-5-5 | 402814 | 206071 | 0.1433 | 14.0089 | 1296 | 2592 |
+| 2026-10-16 | room-risknotes | 9 | anthropic/claude-haiku-5-5 | 404698 | 196091 | 0.1384 | 13.8705 | 1924 | 3848 |
+| 2026-10-16 | room-risknotes | 9 | anthropic/claude-haiku-5-5 | 294926 | 241312 | 0.1499 | 13.7206 | 4587 | 6116 |
+| 2026-10-16 | room-risknotes | 9 | anthropic/claude-haiku-5-5 | 298033 | 251589 | 0.1556 | 13.5650 | 1732 | 5196 |
+| 2026-10-16 | room-risknotes | 9 | anthropic/claude-haiku-5-5 | 298033 | 107901 | 0.0838 | 13.4812 | 1732 | 6928 |
+| 2026-10-16 | room-risknotes | 9 | anthropic/claude-haiku-5-5 | 1262619 | 520144 | 0.3761 | 13.1051 | 116044 | 6928 |
+| 2026-10-16 | room-room | 9 | anthropic/claude-haiku-5-5 | 53539 | 6191 | 0.0084 | 13.0967 |
+| 2026-10-16 | room-room | 9 | anthropic/claude-haiku-5-5 | 0 | 0 | 0.0000 | 13.0967 |
+| 2026-10-16 | room-room | 9 | anthropic/claude-haiku-5-5 | 37164 | 3793 | 0.0056 | 13.0911 |
+| 2026-10-16 | room-room | 9 | anthropic/claude-haiku-5-5 | 0 | 0 | 0.0000 | 13.0911 |
+| 2026-10-16 | room-room | 9 | anthropic/claude-haiku-5-5 | 0 | 0 | 0.0000 | 13.0911 |
+| 2026-10-16 | room-room | 9 | anthropic/claude-haiku-5-5 | 0 | 0 | 0.0000 | 13.0911 |
+| 2026-10-16 | room-room | 9 | anthropic/claude-haiku-5-5 | 0 | 0 | 0.0000 | 13.0911 |
+| 2026-10-16 | room-risknotes | 9 | anthropic/claude-haiku-5-5 | 2368076 | 812620 | 0.6316 | 12.4595 | 129900 | 6928 |
+| 2026-10-16 | room-room | 9 | anthropic/claude-haiku-5-5 | 129720 | 12937 | 0.0194 | 12.4401 |
+| 2026-10-16 | room-room | 9 | anthropic/claude-haiku-5-5 | 325130 | 95900 | 0.0805 | 12.3596 |
+| 2026-10-17 | room-room | 9 | anthropic/claude-haiku-5-5 | 387681 | 119829 | 0.0985 | 12.2611 | 2316 | 1115 |
+| 2026-10-17 | room-paragraphs | 9 | anthropic/claude-haiku-5-5 | 446211 | 60917 | 0.0719 | 12.1892 | 35838 | 2172 |
+| 2026-10-17 | room-levels | 9 | anthropic/claude-haiku-5-5 | 81622 | 40553 | 0.0284 | 12.1608 |
+| 2026-10-17 | room-levels | 9 | anthropic/claude-haiku-5-5 | 79114 | 28904 | 0.0224 | 12.1384 |
+| 2026-10-17 | room-risknotes | 9 | anthropic/claude-haiku-5-5 | 869118 | 483668 | 0.3161 | 11.8223 | 142494 | 8636 |
+| 2026-10-17 | room-levels | 9 | anthropic/claude-haiku-5-5 | 351617 | 118386 | 0.0944 | 11.7279 |
+| 2026-10-17 | room-levels | 9 | anthropic/claude-haiku-5-5 | 362953 | 122088 | 0.0973 | 11.6306 |
+| 2026-10-17 | room-levels | 9 | anthropic/claude-haiku-5-5 | 388241 | 142439 | 0.1101 | 11.5205 | 0 | 2690 |
+| 2026-10-17 | room-risknotes | 9 | anthropic/claude-haiku-5-5 | 2047593 | 746274 | 0.5643 | 10.9562 | 153289 | 8636 |
+| 2026-10-17 | room-levels | 9 | anthropic/claude-haiku-5-5 | 363571 | 135206 | 0.1040 | 10.8522 | 0 | 2690 |
+| 2026-10-17 | room-levels | 9 | anthropic/claude-haiku-5-5 | 366954 | 131203 | 0.1021 | 10.7501 | 2690 | 0 |
+| 2026-10-17 | room-levels | 9 | anthropic/claude-haiku-5-5 | 457157 | 159828 | 0.1255 | 10.6246 | 1614 | 1076 |
+| 2026-10-17 | room-risknotes | 9 | anthropic/claude-haiku-5-5 | 837855 | 511613 | 0.3270 | 10.2976 | 142494 | 8636 |
+| 2026-10-17 | room-levels | 9 | anthropic/claude-haiku-5-5 | 392321 | 132283 | 0.1054 | 10.1922 | 0 | 2690 |
+| 2026-10-17 | room-risknotes | 9 | anthropic/claude-haiku-5-5 | 1879524 | 869427 | 0.6097 | 9.5825 | 146812 | 8636 |
+| 2026-10-17 | room-levels | 9 | anthropic/claude-haiku-5-5 | 424743 | 149976 | 0.1175 | 9.4650 | 0 | 2690 |
+| 2026-10-17 | room-levels | 9 | anthropic/claude-haiku-5-5 | 83951 | 20618 | 0.0187 | 9.4463 |
+| 2026-10-17 | room-risknotes | 9 | anthropic/claude-haiku-5-5 | 2445651 | 1063891 | 0.7620 | 8.6843 | 164084 | 8636 |
+| 2026-10-17 | room-levels | 9 | anthropic/claude-haiku-5-5 | 648042 | 165967 | 0.1479 | 8.5364 | 0 | 2690 |
+| 2026-10-17 | room-risknotes | 9 | anthropic/claude-haiku-5-5 | 2319177 | 1001369 | 0.7184 | 7.8180 | 159766 | 8636 |
+| 2026-10-17 | room-levels | 9 | anthropic/claude-haiku-5-5 | 103059 | 17229 | 0.0189 | 7.7991 |
+| 2026-10-17 | room-levels | 9 | anthropic/claude-haiku-5-5 | 122583 | 42334 | 0.0334 | 7.7657 |
+| 2026-10-17 | room-levels | 9 | anthropic/claude-haiku-5-5 | 158103 | 38345 | 0.0350 | 7.7307 |
+| 2026-10-17 | room-risknotes | 9 | anthropic/claude-haiku-5-5 | 1640215 | 644914 | 0.4731 | 7.2576 | 151130 | 8636 |
+| 2026-10-17 | room-levels | 9 | anthropic/claude-haiku-5-5 | 544389 | 222543 | 0.1658 | 7.0918 | 0 | 2690 |
+| 2026-10-17 | room-risknotes | 9 | anthropic/claude-haiku-5-5 | 1074466 | 588012 | 0.3886 | 6.7032 | 144653 | 8636 |
+| 2026-10-17 | room-levels | 9 | anthropic/claude-haiku-5-5 | 478039 | 187216 | 0.1415 | 6.5617 | 0 | 2690 |
+| 2026-10-17 | room-risknotes | 9 | anthropic/claude-haiku-5-5 | 1968940 | 828907 | 0.5978 | 5.9639 | 153289 | 8636 |
+| 2026-10-18 | room-levels | 9 | anthropic/claude-haiku-5-5 | 537022 | 181185 | 0.1444 | 5.8195 | 0 | 2690 |
+| 2026-10-18 | room-levels | 9 | anthropic/claude-haiku-5-5 | 112377 | 43423 | 0.0330 | 5.7865 | 0 | 523 |
+| 2026-10-18 | room-levels | 9 | anthropic/claude-haiku-5-5 | 94958 | 25022 | 0.0220 | 5.7645 | 0 | 572 |

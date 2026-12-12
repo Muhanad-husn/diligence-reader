@@ -47,6 +47,19 @@ spec:
               value: {{ include "diligence-reader.volumes" . | fromYamlArray | toJson | quote }}
             - name: RLM_K8S_VOLUME_MOUNTS
               value: {{ include "diligence-reader.volumeMounts" . | fromYamlArray | toJson | quote }}
+            {{- with .Values.anthropicKey }}
+            {{- if .secretName }}
+            - name: RLM_K8S_ANTHROPIC_SECRET
+              value: {{ .secretName | quote }}
+            - name: RLM_K8S_ANTHROPIC_SECRET_KEY
+              value: {{ .secretKey | quote }}
+            - name: ANTHROPIC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .secretName | quote }}
+                  key: {{ .secretKey | quote }}
+            {{- end }}
+            {{- end }}
             {{- range $name, $value := .Values.extraEnv }}
             - name: {{ $name }}
               value: {{ $value | quote }}

@@ -85,7 +85,8 @@ def test_the_settings_are_the_defaults_until_some_are_saved_and_carry_what_the_p
     assert "z-ai/glm-5.3-flash" in choices and OPEN_SONNET in choices
     assert CODE_SONNET not in choices and CODE_HAIKU not in choices
     assert not any(choice.startswith("bedrock/") for choice in choices)
-    assert found["needs_key"] is True
+    # The defaults are the levels on the Anthropic API, which need no OpenRouter key.
+    assert found["needs_key"] is False
     assert "presets" not in found and "regions" not in found
 
 
@@ -112,7 +113,7 @@ def test_a_put_may_name_some_fields_and_keeps_the_rest(api):
 
 
 @pytest.mark.parametrize("body, named", [
-    ({"writer": "bedrock/claude-sonnet-5-5"}, "bedrock/claude-sonnet-5-5"),
+    ({"writer": "bedrock/claude-opus-9"}, "bedrock/claude-opus-9"),
     ({"notes": "acme/not-a-model"}, "acme/not-a-model"),
     ({"write": "tree", "group": "anthropic/claude-haiku-9"}, "anthropic/claude-haiku-9"),
 ])
@@ -144,13 +145,11 @@ def test_claude_code_is_refused_when_the_machine_has_none(api):
     assert response.status_code == 422 and "Claude Code" in response.json()["message"]
 
 
-def test_claude_code_is_offered_and_defaulted_when_the_machine_has_it(api, with_claude_code):
+def test_claude_code_is_offered_when_the_machine_has_it_and_the_defaults_stay_the_levels(api, with_claude_code):
     found = api.get("/api/settings").json()
     assert found["claude_code"] is True
     assert CODE_SONNET in found["choices"] and CODE_HAIKU in found["choices"]
-    assert found["settings"]["notes"] == CODE_HAIKU
-    assert found["settings"]["writer"] == CODE_SONNET
-    assert found["settings"]["write"] == "both-tree-first"
+    assert found["settings"] == settings.LEVELS_DEFAULTS.to_dict()
     assert api.put("/api/settings", json={"writer": CODE_SONNET}).status_code == 200
 
 

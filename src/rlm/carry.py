@@ -47,7 +47,17 @@ STOP_WORDS = frozenset(stem(word) for word in STOP_SOURCE.split())
 def cut_days(text) -> str:
     """The text with every day it names cut out, so a day is not read as a number or a word."""
     text = straighten(str(text))
-    for start, end, _ in reversed(date_matches(text)):
+    found = date_matches(text)
+    if all(found[place][1] <= found[place + 1][0] for place in range(len(found) - 1)):
+        # Days that do not overlap are cut in one pass; cutting each out of the whole string in
+        # turn grows with the square of a long section's days.
+        kept = []
+        at = 0
+        for start, end, _ in found:
+            kept += [text[at:start], " "]
+            at = end
+        return "".join(kept) + text[at:]
+    for start, end, _ in reversed(found):
         text = text[:start] + " " + text[end:]
     return text
 

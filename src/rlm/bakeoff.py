@@ -51,7 +51,7 @@ NOT_RUN = "not run"
 # The three gate samples, in the order a run takes them.
 SAMPLES = ("atlas", "northwind", "northstar-dental")
 
-# One full note pass on sample 1, as PLAN.md section 5 sizes it: the yardstick a tier is
+# One full note pass on sample 1, as archive/PLAN-2026-10-16.md section 5 sizes it: the yardstick a tier is
 # ordered by.
 PASS_TOKENS = (90_000, 60_000)
 

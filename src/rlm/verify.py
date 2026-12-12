@@ -71,6 +71,8 @@ from rlm.write import (
     EVIDENCE_HEADING,
     HEADINGS,
     LEFT_OUT_HEADING,
+    BREAKDOWN_HEADING,
+    REQUEST_HEADING,
     _CITATION,
     body_lines,
     citations,
@@ -122,9 +124,8 @@ _DIGIT_RUN = re.compile(r"\d+")
 # end of a sentence and is not part of the number.
 _WHOLE_NUMBER = re.compile(r"\d+(?:\.\d+)*")
 
-# The citation group at the end of a sentence or a line, with the full stop after it. A
-# citation of the group is written in either of the two forms rlm.write reads.
-_TRAILING = re.compile(r"((?:\s*" + CITATION_TEXT + r")+)\s*[.!?\"']*\s*$")
+# One citation, in either of the two forms rlm.write reads.
+_ONE_CITATION = re.compile(CITATION_TEXT)
 
 
 # ---------------------------------------------------------------- reading the room off disk
@@ -202,7 +203,7 @@ def narrative_blocks(report: str) -> list[tuple[str, str]]:
             lines.append(line)
     if heading is not None:
         blocks.append((heading, "\n".join(lines)))
-    return [(name, text) for name, text in blocks if name not in (EVIDENCE_HEADING, LEFT_OUT_HEADING)]
+    return [(name, text) for name, text in blocks if name not in (EVIDENCE_HEADING, LEFT_OUT_HEADING, BREAKDOWN_HEADING, REQUEST_HEADING)]
 
 
 def strip_citations(text: str) -> str:
@@ -212,8 +213,17 @@ def strip_citations(text: str) -> str:
 
 def trailing_citations(text: str) -> list[tuple[str, str]]:
     """The citations of the group at the end of a sentence or a line, or none where there is none."""
-    match = _TRAILING.search(text.rstrip())
-    return citations(match.group(1)) if match else []
+    # Read from the end one bracket at a time. A pattern searched over the whole line tries
+    # every split of a run of citations that words follow, which never ends on a long run.
+    rest = text.rstrip().rstrip(".!?\"'").rstrip()
+    group: list[str] = []
+    while rest.endswith("]"):
+        start = rest.rfind("[")
+        if start < 0 or not _ONE_CITATION.fullmatch(rest[start:]):
+            break
+        group.insert(0, rest[start:])
+        rest = rest[:start].rstrip()
+    return citations(" ".join(group))
 
 
 def cited_sentences(text: str) -> list[tuple[str, list[tuple[str, str]]]]:

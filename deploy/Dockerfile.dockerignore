@@ -9,5 +9,6 @@
 !src/rlm
 !app
 !web
+!deploy/service.json
 **/__pycache__
 **/*.py[cod]

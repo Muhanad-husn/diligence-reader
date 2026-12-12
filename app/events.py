@@ -3,7 +3,8 @@
 The command writes run.json at every stage boundary. A Deriver is fed each reading of it, with
 the count of notes written so far and the runner's status, and gives the events that reading
 adds: RUN_STARTED and a STATE_SNAPSHOT first, a STEP_STARTED and a STEP_FINISHED per stage in
-the order the stages run, a STATE_DELTA whenever the documents noted, the dollars, the stage or
+the order the stages run (the stages run.json names, as a levels run does, else rlm.cli.STAGES),
+a STATE_DELTA whenever the documents noted, the dollars, the stage or
 the estimate move, and one RUN_FINISHED or RUN_ERROR at the end. stream() polls the run folder
 and sends those events as server-sent events.
 """
@@ -31,15 +32,18 @@ from rlm.cli import RUN_FILE, STAGES
 
 # The one-line fix shown beside each code a run stops on.
 FIXES = {
-    "key-refused": "OpenRouter refused the key. Check it, or connect a new one, and retry.",
-    "no-credits": "The OpenRouter account is out of credits. Add credits, then retry.",
-    "rate-limited": "OpenRouter is limiting requests. Wait a few minutes, then retry.",
+    "key-refused": "The model provider refused the key. Check the OpenRouter or Anthropic key, or the AWS credentials, and retry.",
+    "no-credits": "The account is out of credits. Add credits with the provider that refused, then retry.",
+    "rate-limited": "The provider is limiting requests. Wait a few minutes, then retry.",
     "empty-reply": "The model sent back nothing. Retry; the stages already done are kept.",
     "unreadable-file": "A file in the room could not be read. Remove or replace it and upload again.",
     "verify-failed": "The report did not pass its checks. Retry to write it again.",
     "unknown-model": "A model id is not one this tool can run. Pick the models again and retry.",
     "bad-settings": "The model settings cannot be run. Change them and retry.",
     "declined": "The estimate was not accepted, so nothing was sent.",
+    "no-route": "No route to Claude is funded for this run. The founder sets the funding in the service configuration.",
+    "cap-reached": "A call would pass the client's cap or the service's cap, so it was not sent. Raise the cap, then retry.",
+    "input-too-large": "A call would carry more than 100,000 input tokens, so it was not sent. Report a problem.",
     "stopped": "You stopped the run. Retry resumes from the stage that stopped.",
     "unexpected": "The run stopped for an unexpected reason. Read run.log in the run folder, then retry.",
 }
@@ -60,6 +64,7 @@ class Deriver:
         self.ended = False
         self.started: set[str] = set()
         self.finished: set[str] = set()
+        self.stages: tuple[str, ...] = STAGES
         self.values = {"stage": None, "documents_noted": 0, "dollars": 0.0, "estimate": None}
 
     def feed(
@@ -86,16 +91,18 @@ class Deriver:
                 self.ended = True
             return found
 
+        if state.get("stages"):
+            self.stages = tuple(state["stages"])
         stage = state.get("stage")
-        if stage in STAGES:
-            found += self.reach(STAGES.index(stage))
+        if stage in self.stages:
+            found += self.reach(self.stages.index(stage))
         found += self.delta(state, live_noted)
 
         if process == "running":
             return found
         status = state.get("status")
         if status == "done":
-            found += self.reach(len(STAGES))
+            found += self.reach(len(self.stages))
             found.append(
                 RunFinishedEvent(
                     thread_id=self.run_id,
@@ -115,13 +122,13 @@ class Deriver:
     def reach(self, position: int) -> list[BaseEvent]:
         """Finishes every stage before position, starting any not yet started, and starts the one at it."""
         found: list[BaseEvent] = []
-        for stage in STAGES[:position]:
+        for stage in self.stages[:position]:
             found += self.start(stage)
             if stage not in self.finished:
                 self.finished.add(stage)
                 found.append(StepFinishedEvent(step_name=stage))
-        if position < len(STAGES):
-            found += self.start(STAGES[position])
+        if position < len(self.stages):
+            found += self.start(self.stages[position])
         return found
 
     def start(self, stage: str) -> list[BaseEvent]:

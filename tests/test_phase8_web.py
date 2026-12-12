@@ -38,6 +38,10 @@ from rlm.key import load_key
 from test_phase8_api import BAD_KEY, GOOD_KEY, SLOW_KEY, SRC, TESTS, free_port
 from test_phase8_command import ROOM, copy_room
 
+# This module tests the earlier pipeline, the map and the dossier, which the levels replaced as
+# the default; every test here runs on the open models saved as its settings.
+pytestmark = pytest.mark.usefixtures("earlier_pipeline")
+
 WEB = ROOT / "web"
 CRASH_KEY = "sk-or-v1-test-CRASHKEY-0123456789abcdef"
 SIGNED_KEY = "sk-or-v1-test-SIGNEDIN-0123456789abcdef"
@@ -690,3 +694,61 @@ def test_the_page_loads_its_markdown_library_from_the_machine(web):
     assert page.evaluate("() => typeof marked.parse") == "function"
     assert any(urlparse(request.url).path == "/vendor/marked.min.js" for request in web.local_requests())
     web.assert_kept_in()
+
+
+# ---------------------------------------------------------------- the levels pipeline on the page
+
+
+@pytest.fixture
+def levels_page(web, monkeypatch):
+    """The page on the defaults of today: no saved settings, so the report is written in levels.
+    ANTHROPIC_API_KEY is taken out, so the server's estimate counts nothing on the Anthropic API."""
+    from rlm import settings
+
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    settings.settings_path().unlink(missing_ok=True)
+    return web
+
+
+def text_room(tmp_path: Path) -> Path:
+    room = tmp_path / "levels-room"
+    room.mkdir()
+    (room / "credit.txt").write_text("CREDIT AGREEMENT\n\nA change of control of Acme is a default.\n", encoding="utf-8")
+    return room
+
+
+def test_the_page_writes_in_levels_by_default_and_needs_no_openrouter_key_for_it(levels_page, tmp_path):
+    page = levels_page.page
+    page.goto(levels_page.served.url)
+
+    expect(page.locator("#write-mode")).to_have_value("levels")
+    expect(page.locator("#model-notes")).to_have_value("anthropic/claude-haiku-5-5")
+    expect(page.locator("#model-writer")).to_have_value("anthropic/claude-haiku-5-5")
+    offered = page.eval_on_selector_all("#model-choices option", "options => options.map(option => option.value)")
+    assert {"anthropic/claude-haiku-5-5", "anthropic/claude-sonnet-5-5"} <= set(offered)
+
+    page.set_input_files("#room-folder", str(text_room(tmp_path)))
+    page.click("#upload")
+
+    expect(page.locator("#estimate-card")).to_be_visible()
+    expect(page.locator("#estimate-dollars")).to_contain_text("$")
+    expect(page.locator("#estimate-notes-model")).to_have_text("anthropic/claude-haiku-5-5")
+    card = page.inner_text("#estimate-card")
+    assert "OpenRouter credits" not in card
+    assert "Anthropic" in card
+    [upload] = [post for post in keyed_posts(levels_page) if urlparse(post.url).path == "/runs"]
+    assert upload.headers.get("x-openrouter-key") is None
+    levels_page.assert_kept_in()
+
+
+def test_an_openrouter_writer_still_asks_for_the_key_before_the_upload(levels_page, tmp_path):
+    page = levels_page.page
+    page.goto(levels_page.served.url)
+    expect(page.locator("#write-mode")).to_have_value("levels")
+
+    page.fill("#model-writer", "z-ai/glm-5.3")
+    page.set_input_files("#room-folder", str(text_room(tmp_path)))
+    page.click("#upload")
+
+    expect(page.locator("#key-state")).to_have_text("no key: connect a key before the upload")
+    assert levels_page.served.run_dirs() == []
