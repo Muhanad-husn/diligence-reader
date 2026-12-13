@@ -17,7 +17,7 @@
 # the funding of each route, the caps and the meter file. Mount a configuration of your own
 # over /app/deploy/service.json to change them; the funding is configuration, not code.
 
-FROM python:3.13-slim@sha256:3dd7cc108ec1493442514f5c2a871af6af0ec31d768ff6e378a93340c3b3db5f AS deps
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS deps
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
